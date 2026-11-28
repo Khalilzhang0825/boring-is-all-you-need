@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-  Boring Harness v4.0.0 - Windows One-Click Migration Installer
+  Boring Harness v4.1.0 - Windows One-Click Migration Installer
 .DESCRIPTION
   Restores exported skills, plugins, memory instincts/vault, and safe host preferences,
-  then installs Boring Harness v4.0.0 hooks and rules onto Windows (%USERPROFILE%).
+  then installs Boring Harness v4.1.0 hooks and rules onto Windows (%USERPROFILE%).
 #>
 param(
   [string]$Targets = "all",

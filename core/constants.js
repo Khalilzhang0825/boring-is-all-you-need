@@ -5,7 +5,7 @@ const BRAND_NAME = 'Boring Harness';
 const DATA_DIR_NAME = 'boring-harness';
 const PLUGIN_NAME = 'boring-harness';
 const CLI_PREFIX = '[boring-harness]';
-const VERSION = '4.0.0';
+const VERSION = '4.1.0';
 const CORE_RULES_MAX_LINES = 75;
 
 const EVOLVE_BUDGET = Object.freeze({

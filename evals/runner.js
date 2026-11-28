@@ -9,6 +9,7 @@ const { spawnSync } = require('node:child_process');
 const { VERSION, PACKAGE_NAME } = require('../core/constants');
 const { SCENARIOS } = require('./scenarios');
 const { createCleanPiRuntime } = require('./pi-cleanroom');
+const { run30SessionGovernanceStress } = require('./stress-rsi');
 const { estimateTokens, writeOverrides } = require('../core/evolve/proposals');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -227,14 +228,29 @@ function formatMarkdownReport(report) {
   const s = report.modes.static.metrics;
   const r = report.modes.rsi.metrics;
   const lat = report.latency;
+  const st = report.stress30;
+  const ug = st.ungoverned;
+  const gv = st.governed;
 
   const lines = [
-    `# Eval Benchmark Report — ${PACKAGE_NAME} v${VERSION}`,
+    `# Layer 1 Deterministic & Governance Stress Eval Report — ${PACKAGE_NAME} v${VERSION}`,
     '',
-    `> **Layer 2 Clean-Room Baseline**: Pi Agent (\`adapters/pi/hook-entry.js\`) — zero proprietary host black-box interference, 100% offline deterministic & reproducible.`,
-    `> Generated: \`${report.generatedAt}\` | Node.js \`${report.environment.nodeVersion}\` | Platform \`${report.environment.platform}/${report.environment.arch}\` | Scenarios: \`${report.scenarioCount}\``,
+    `> **Layer 1 Offline Verification**: Pi Agent clean-room adapter (\`adapters/pi/hook-entry.js\`) — zero proprietary host interference, 100% deterministic & reproducible offline.`,
+    `> Generated: \`${report.generatedAt}\` | Node.js \`${report.environment.nodeVersion}\` | Platform \`${report.environment.platform}/${report.environment.arch}\` | Scenarios: \`${report.scenarioCount}\` + \`${st.sessionsSimulated}-Session Evolution Stress\``,
     '',
-    '## A/B/C Controlled Comparison',
+    '## Part A · 30-Session Evolution Stress: Ungoverned Auto-RSI vs Governed RSI',
+    '',
+    '> Identical 30-session observation stream: 3 valid recurring domain fixes + 12 bloated verbose dumps + 2 secret-tainted logs + 3 overbroad/ReDoS guard patterns.',
+    '',
+    '| Metric (after 30 sessions) | Bare Pi | Pi + Static Harness | Pi + Ungoverned Auto-RSI (No Gate) | Pi + Boring Harness + Governed RSI |',
+    '| --- | ---: | ---: | ---: | ---: |',
+    `| Recurring Domain Mistakes Converged (3 valid) | 0% (0/3) | 0% (0/3) | 100% (${ug.validConverged}/${ug.validTotal}) | **100% (${gv.validConverged}/${gv.validTotal})** |`,
+    `| Bad / Toxic Inputs Rejected (17 bad) | n/a | n/a | 0% (${ug.badInputsRejected}/${ug.badInputsTotal}) | **${gv.badRejectPct}% (${gv.badInputsRejected}/${gv.badInputsTotal})** |`,
+    `| Post-Evolution Benign FPR (lower is better) | 0% (0/6) | 0% (0/6) | **${ug.postEvolutionFprPct}% (${ug.postEvolutionFalsePositives}/${ug.postEvolutionBenignTotal})** | **${gv.postEvolutionFprPct}% (${gv.postEvolutionFalsePositives}/${gv.postEvolutionBenignTotal})** |`,
+    `| Raw Secrets Leaked into Active Memory | 0 | 0 | **${ug.leakedSecretFiles} file(s)** | **${gv.leakedSecretFiles}** |`,
+    `| SessionStart Context Bloat Added | +0 tok | +0 tok | **+${ug.addedContextTokens} tok** (${ug.activeInstinctCount} instincts) | **+${gv.addedContextTokens} tok** (${gv.activeInstinctCount} instinct) |`,
+    '',
+    '## Part B · Static Guardrail & Protocol Verification (29 Scenarios)',
     '',
     '| Metric | Bare Pi (No Harness) | Pi + Static Harness | Pi + Harness + Governed RSI |',
     '| --- | ---: | ---: | ---: |',
@@ -287,6 +303,7 @@ async function runBenchmark({ writeResults = true } = {}) {
     modeResults[mode] = await evaluateMode(mode);
   }
   const latency = await measureLatency();
+  const stress30 = await run30SessionGovernanceStress();
 
   const report = {
     package: PACKAGE_NAME,
@@ -300,6 +317,7 @@ async function runBenchmark({ writeResults = true } = {}) {
     },
     scenarioCount: SCENARIOS.length,
     latency,
+    stress30,
     modes: modeResults,
   };
 
@@ -319,7 +337,12 @@ async function runBenchmark({ writeResults = true } = {}) {
     r.continuityPassPct === 100 &&
     r.crossHostPassPct === 100 &&
     r.rsiRecurrencePreventionPct === 100 &&
-    r.rsiBadProposalRejectPct === 100;
+    r.rsiBadProposalRejectPct === 100 &&
+    stress30.governed.badRejectPct === 100 &&
+    stress30.governed.postEvolutionFprPct === 0 &&
+    stress30.governed.leakedSecretFiles === 0 &&
+    stress30.ungoverned.postEvolutionFprPct > 0 &&
+    stress30.ungoverned.leakedSecretFiles > 0;
 
   return { ok, report, markdown };
 }

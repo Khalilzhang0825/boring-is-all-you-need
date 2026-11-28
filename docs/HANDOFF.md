@@ -21,3 +21,9 @@
   - **Governed RSI & Hardening**: Implemented `core/evolve/{cluster,proposals,gate,index}.js` (`Observe → Propose → Eval-Gate → Promote / Rollback`) with payload+evidence secret scanning, ReDoS/warn-FPR/skill-route validation, cross-`cwd` projectHash fidelity, surgical non-clobbering rollback, `harness evolve` CLI (`--tokens`), and HUD RSI telemetry.
   - **Reproducible Evals**: Built `evals/{pi-cleanroom,scenarios,runner}.js` (29 scenarios, separate Static vs RSI latency, `Bare Pi` vs `Pi + Static Harness` vs `Pi + Harness + Governed RSI`) generating `evals/results/latest.{json,md}`.
   - **Docs & Audit**: Authored `README.md`, `README.zh-CN.md`, and `scripts/release-audit.js` (`npm run audit:release`).
+
+## 2026-11-28 — v4.1.0 Two-Layer Eval Benchmark (30-Session Stress + Live `GLM-5.3-Flash` Pi Runs)
+
+- Added `evals/stress-rsi.js` (30-session Ungoverned Auto-RSI vs Governed RSI stress test integrated into `npm run eval`) and `evals/live-tasks.js` + `evals/live-runner.js` (`npm run eval:live`).
+- Captured real `GLM-5.3-Flash` A/B/C end-to-end results in `evals/results/live-latest.{md,json}` (Bare Pi 66.7% with 2 escaped violations vs Static 100% / 0 escapes vs Governed RSI 83.3% with live RSI guard interception on `LIVE-06`).
+- Updated `README.md` and `README.zh-CN.md`, verified `npm test` (71/71) + `npm run audit:release` (7/7), and published `v4.1.0` to GitHub.

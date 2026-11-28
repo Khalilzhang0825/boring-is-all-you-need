@@ -2,8 +2,16 @@
 
 ## Current Phase
 
-- Phase: **Open-Source Release Ready (`boring-is-all-you-need` v4.0.0 — Cross-Host + Pi Clean-Room Adapter + Governed RSI + Public Evals)**
+- Phase: **Published v4.1.0 (`boring-is-all-you-need` — Two-Layer Eval Suite: 30-Session Governance Stress + Live `GLM-5.3-Flash` Pi Benchmark)**
 - Last Updated: 2026-11-28
+
+## 2026-11-28（v4.1.0 — 双层 Eval 升级：30 会话无门禁 vs 受控自进化压测 + 真实 GLM-5.3-Flash 端到端实测）
+
+### Completed
+
+- **Layer 1 Upgrade (`evals/stress-rsi.js` + `evals/runner.js`)**: Added 30-session governance stress comparison (`Bare Pi` vs `Static Harness` vs `Ungoverned Auto-RSI` vs `Boring Harness + Governed RSI`) proving 103× less context bloat (`+36 tok` vs `+3,718 tok`), `0%` vs `33.3%` post-evolution FPR, and `0` vs `2` leaked secret files.
+- **Layer 2 Live Pi + LLM Benchmark (`evals/live-tasks.js` + `evals/live-runner.js`, `npm run eval:live`)**: Built zero-dependency OpenAI/GLM-compatible 4-tool Pi runner across 6 coding trap tasks and executed real empirical A/B/C runs on `GLM-5.3-Flash` (`evals/results/live-latest.{md,json}`).
+- **README & Release Sync**: Integrated both Layer 1 and real Layer 2 empirical tables (with transparent variance and token trade-off notes) into `README.md` and `README.zh-CN.md`.
 
 ## 2026-11-28（v4.0.0 — 开源产品化、Pi 洁净适配器、Governed RSI 与公开 Eval 基准）
 
