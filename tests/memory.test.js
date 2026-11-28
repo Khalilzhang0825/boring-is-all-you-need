@@ -1,0 +1,826 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
+
+const memory = require('../core/memory');
+
+const REPO_ROOT = path.resolve(__dirname, '..');
+
+function makeSandbox(t, prefix = 'harness-mem-test-') {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dataDir = path.join(root, 'data');
+  const projA = path.join(root, 'proj-a');
+  const projB = path.join(root, 'proj-b');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(projA, { recursive: true });
+  fs.mkdirSync(projB, { recursive: true });
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  return {
+    root,
+    dataDir,
+    projA,
+    projB,
+    env: { HARNESS_DATA_DIR: dataDir, HOME: path.join(root, 'fake-home') },
+  };
+}
+
+test('global.core.md and global.zh-CN.md are strictly <= 75 lines, neutral, and contain required sections', () => {
+  const enPath = path.join(REPO_ROOT, 'core', 'rules', 'global.core.md');
+  const enRaw = fs.readFileSync(enPath, 'utf8');
+  const enLines = (enRaw.match(/\n/g) || []).length;
+  assert.ok(enLines <= 75, `Expected EN <= 75 lines, got ${enLines}`);
+  assert.equal(/khalil/i.test(enRaw), false, 'global.core.md must not hardcode personal names');
+  assert.ok(enRaw.includes('§1') && enRaw.includes('§2') && enRaw.includes('§3') && enRaw.includes('§4'));
+  assert.ok(enRaw.includes('SDD') && enRaw.includes('TDD'));
+  assert.ok(enRaw.includes('Search-First'));
+  assert.ok(enRaw.includes('shortcut: <limit>, <when to upgrade>'));
+  assert.ok(enRaw.includes('catch {}'));
+  assert.ok(enRaw.includes('git status'), 'Must include post-compaction recovery rule');
+  assert.ok(/multi-agent/i.test(enRaw), 'Must include multi-agent claim rule');
+
+  const zhPath = path.join(REPO_ROOT, 'core', 'rules', 'global.zh-CN.md');
+  const zhRaw = fs.readFileSync(zhPath, 'utf8');
+  const zhLines = (zhRaw.match(/\n/g) || []).length;
+  assert.ok(zhLines <= 75, `Expected zh-CN <= 75 lines, got ${zhLines}`);
+  assert.equal(/khalil/i.test(zhRaw), false, 'global.zh-CN.md must not hardcode personal names');
+  assert.ok(zhRaw.includes('§1') && zhRaw.includes('§4') && zhRaw.includes('认领'));
+});
+
+test('starter doc templates exist in core/templates/docs/', () => {
+  const required = ['PRD.md', 'SPEC.md', 'STATUS.md', 'DECISIONS.md', 'HANDOFF.md'];
+  for (const name of required) {
+    const filePath = path.join(REPO_ROOT, 'core', 'templates', 'docs', name);
+    assert.ok(fs.existsSync(filePath), `Missing template ${name}`);
+    const content = fs.readFileSync(filePath, 'utf8');
+    assert.ok(content.trim().length > 20, `Template ${name} is unexpectedly empty`);
+  }
+  const statusTemplate = fs.readFileSync(path.join(REPO_ROOT, 'core', 'templates', 'docs', 'STATUS.md'), 'utf8');
+  assert.ok(statusTemplate.includes('并行认领'), 'STATUS.md template must align with multi-agent claim rule');
+});
+
+test('resolveDataDir and resolveProjectIdentity handle git repos, worktrees, and non-git dirs', (t) => {
+  const sb = makeSandbox(t);
+  assert.equal(memory.resolveDataDir(sb.env), sb.dataDir);
+  assert.equal(
+    memory.resolveDataDir({ HOME: sb.env.HOME }),
+    path.join(sb.env.HOME, '.local', 'share', 'boring-harness')
+  );
+
+  const nonGitId = memory.resolveProjectIdentity(sb.projA);
+  assert.equal(nonGitId.projectRoot, path.resolve(sb.projA));
+  assert.equal(nonGitId.repoId, null);
+  assert.equal(nonGitId.projectHash.length, 12);
+  const expectedNonGitHash = crypto
+    .createHash('sha256')
+    .update(nonGitId.projectRoot)
+    .digest('hex')
+    .slice(0, 12);
+  assert.equal(nonGitId.projectHash, expectedNonGitHash);
+
+  // Real git repo + nested dir + worktree share identical repoId & projectHash.
+  const gitRepo = path.join(sb.root, 'git-repo');
+  fs.mkdirSync(gitRepo);
+  execFileSync('git', ['init'], { cwd: gitRepo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: gitRepo });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: gitRepo });
+  fs.writeFileSync(path.join(gitRepo, 'README.md'), 'init\n');
+  execFileSync('git', ['add', 'README.md'], { cwd: gitRepo });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: gitRepo, stdio: 'ignore' });
+
+  const nested = path.join(gitRepo, 'src', 'nested');
+  fs.mkdirSync(nested, { recursive: true });
+  const worktreeDir = path.join(sb.root, 'git-worktree');
+  execFileSync('git', ['worktree', 'add', '-b', 'wt1', worktreeDir], { cwd: gitRepo, stdio: 'ignore' });
+
+  const idMain = memory.resolveProjectIdentity(gitRepo);
+  const idNested = memory.resolveProjectIdentity(nested);
+  const idWorktree = memory.resolveProjectIdentity(worktreeDir);
+
+  assert.equal(idNested.projectRoot, fs.realpathSync(gitRepo).includes('private') ? idMain.projectRoot : path.resolve(gitRepo));
+  assert.equal(idMain.repoId, idNested.repoId);
+  assert.equal(idMain.repoId, idWorktree.repoId);
+  assert.equal(idMain.projectHash, idNested.projectHash);
+  assert.equal(idMain.projectHash, idWorktree.projectHash);
+});
+
+test('findPotentialSecrets detects all required secret classes with redacted previews', () => {
+  const sample = [
+    'const clean = "hello world";',
+    `OPENAI=${['sk', 'AbCdEfGhIjKlMnOpQrStUvWxYz1234'].join('-')}`,
+    `ANTHROPIC=${['sk', 'ant', 'api03', '1234567890abcdefABCDEF'].join('-')}`,
+    `GH=${['ghp', '1234567890abcdef1234567890abcdef1234'].join('_')}`,
+    `GHPAT=${['github', 'pat', '11ABCDEFG0123456789', 'abcdefghijklmnop'].join('_')}`,
+    `AWS=${['AKIA', '1234567890ABCDEF'].join('')}`,
+    `GAPI=${['AIza', 'SyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe'].join('')}`,
+    ['-----BEGIN', 'RSA PRIVATE', 'KEY-----'].join(' '),
+    `Authorization: ${['Bearer', 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload'].join(' ')}`,
+  ].join('\n');
+
+  const hits = memory.findPotentialSecrets(sample);
+  const kinds = new Set(hits.map((h) => h.kind));
+  assert.ok(kinds.has('openai_key'));
+  assert.ok(kinds.has('anthropic_key'));
+  assert.ok(kinds.has('github_token'));
+  assert.ok(kinds.has('github_pat'));
+  assert.ok(kinds.has('aws_access_key'));
+  assert.ok(kinds.has('google_api_key'));
+  assert.ok(kinds.has('private_key'));
+  assert.ok(kinds.has('bearer_token'));
+  assert.equal(hits.find((h) => h.kind === 'openai_key').line, 2);
+  assert.equal(hits.find((h) => h.kind === 'private_key').line, 8);
+  for (const hit of hits) {
+    assert.ok(!hit.preview.includes('1234567890abcdef1234567890abcdef'), 'Preview must redact raw token');
+  }
+  assert.deepEqual(memory.findPotentialSecrets('normal text with no keys'), []);
+});
+
+test('readTranscriptUsage parses Claude, Antigravity fallback, and Codex transcripts', (t) => {
+  const sb = makeSandbox(t);
+
+  // 1. Claude JSONL
+  const claudeFile = path.join(sb.root, 'claude.jsonl');
+  fs.writeFileSync(
+    claudeFile,
+    [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: 'Please fix auth bug' } }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          model: 'claude-sonnet-4-5[1m]',
+          usage: { input_tokens: 1000, cache_read_input_tokens: 40000, cache_creation_input_tokens: 2000 },
+          content: [{ type: 'tool_use', name: 'Edit', input: { file_path: 'src/auth.js' } }],
+        },
+      }),
+    ].join('\n')
+  );
+  const claudeUsage = memory.readTranscriptUsage(claudeFile);
+  assert.equal(claudeUsage.contextTokens, 43000);
+  assert.equal(claudeUsage.windowTokens, 1000000);
+  assert.equal(claudeUsage.windowInferred, true);
+  assert.equal(claudeUsage.model, 'claude-sonnet-4-5[1m]');
+  assert.deepEqual(claudeUsage.recentUserMessages, ['Please fix auth bug']);
+  assert.deepEqual(claudeUsage.modifiedFiles, ['src/auth.js']);
+
+  // 2. Antigravity JSONL (byte-div-4 fallback)
+  const agyFile = path.join(sb.root, 'antigravity.jsonl');
+  const payloadText = 'x'.repeat(800);
+  fs.writeFileSync(
+    agyFile,
+    [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: payloadText }),
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        content: 'done',
+        tool_calls: [{ name: 'write_file', arguments: { Path: 'src/agy.js' } }],
+      }),
+    ].join('\n')
+  );
+  const agyUsage = memory.readTranscriptUsage(agyFile);
+  assert.ok(agyUsage.contextTokens >= 200, `Expected >= 200 fallback tokens, got ${agyUsage.contextTokens}`);
+  assert.equal(agyUsage.windowTokens, 1000000);
+  assert.equal(agyUsage.windowInferred, true);
+  assert.deepEqual(agyUsage.modifiedFiles, ['src/agy.js']);
+
+  // Generic transcript with no model and no Antigravity markers still defaults to 200k
+  const genericFile = path.join(sb.root, 'generic.jsonl');
+  fs.writeFileSync(genericFile, JSON.stringify({ type: 'user', message: { role: 'user', content: 'hello' } }));
+  assert.equal(memory.readTranscriptUsage(genericFile).windowTokens, 200000);
+
+  // 3. Codex JSONL
+  const codexFile = path.join(sb.root, 'codex.jsonl');
+  fs.writeFileSync(
+    codexFile,
+    [
+      JSON.stringify({ type: 'session_meta', payload: { model: 'gpt-5.3-codex' } }),
+      JSON.stringify({
+        type: 'response_item',
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Run checks' }] },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        payload: {
+          type: 'function_call',
+          name: 'apply_patch',
+          arguments: '*** Begin Patch\n*** Update File: lib/core.js\n@@\n*** End Patch',
+        },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: { last_token_usage: { input_tokens: 5000, cached_input_tokens: 15000 }, model_context_window: 272000 },
+        },
+      }),
+    ].join('\n')
+  );
+  const codexUsage = memory.readTranscriptUsage(codexFile);
+  assert.equal(codexUsage.contextTokens, 20000);
+  assert.equal(codexUsage.windowTokens, 272000);
+  assert.equal(codexUsage.windowInferred, false);
+  assert.equal(codexUsage.model, 'gpt-5.3-codex');
+  assert.deepEqual(codexUsage.recentUserMessages, ['Run checks']);
+  assert.deepEqual(codexUsage.modifiedFiles, ['lib/core.js']);
+
+  assert.equal(memory.readTranscriptUsage(path.join(sb.root, 'missing.jsonl')), null);
+});
+
+test('saveSessionSnapshot persists per-project snapshots, prunes >30d, and warns on stale STATUS.md', (t) => {
+  const sb = makeSandbox(t);
+  fs.mkdirSync(path.join(sb.projA, 'docs'), { recursive: true });
+  const statusFile = path.join(sb.projA, 'docs', 'STATUS.md');
+  const codeFile = path.join(sb.projA, 'app.js');
+  fs.writeFileSync(statusFile, '# STATUS\nOld status\n');
+  const oldTime = new Date(Date.now() - 3600 * 1000);
+  fs.utimesSync(statusFile, oldTime, oldTime);
+  fs.writeFileSync(codeFile, 'console.log(1);\n');
+
+  const transcript = path.join(sb.root, 'sess.jsonl');
+  fs.writeFileSync(
+    transcript,
+    JSON.stringify({
+      type: 'assistant',
+      message: {
+        model: 'claude-sonnet-4-5',
+        usage: { input_tokens: 1200 },
+        content: [{ type: 'tool_use', name: 'Edit', input: { file_path: codeFile } }],
+      },
+    })
+  );
+
+  // Create an expired snapshot > 30 days ago
+  const projAHash = memory.resolveProjectIdentity(sb.projA).projectHash;
+  const sessionsDir = path.join(sb.dataDir, 'sessions', projAHash);
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  const expiredFile = path.join(sessionsDir, '2025-01-01-old.md');
+  fs.writeFileSync(expiredFile, 'old');
+  const thirtyFiveDaysAgo = new Date(Date.now() - 35 * 86400 * 1000);
+  fs.utimesSync(expiredFile, thirtyFiveDaysAgo, thirtyFiveDaysAgo);
+
+  const res = memory.saveSessionSnapshot({
+    cwd: sb.projA,
+    sessionId: 'sess-1',
+    transcriptPath: transcript,
+    trigger: 'stop',
+    env: sb.env,
+  });
+
+  assert.ok(fs.existsSync(res.savedPath));
+  assert.ok(fs.existsSync(res.historyPath));
+  assert.equal(fs.existsSync(expiredFile), false, 'Snapshots older than 30 days should be pruned');
+  assert.ok(res.statusStaleWarning.includes('STATUS.md'));
+});
+
+test('loadSessionStartBundle handles off flag, Stale-Replay Guard, maxChars truncation, stack boost, and project isolation', (t) => {
+  const sb = makeSandbox(t);
+  fs.mkdirSync(path.join(sb.projA, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(sb.projA, 'package.json'), JSON.stringify({ dependencies: { react: '^19.0.0' } }));
+  fs.writeFileSync(path.join(sb.projA, 'tsconfig.json'), '{}');
+  fs.writeFileSync(path.join(sb.projA, 'docs', 'STATUS.md'), '# STATUS\nPhase 2 active');
+  fs.writeFileSync(
+    path.join(sb.projA, 'docs', 'HANDOFF.md'),
+    '# HANDOFF\n\n## 2026-11-10 — old\nOld entry\n\n## 2026-11-14 — new\nLatest handoff task\n'
+  );
+
+  memory.saveSessionSnapshot({ cwd: sb.projA, sessionId: 's1', env: sb.env });
+  memory.vaultHandoff(
+    { fromHost: 'codex', toHost: 'claude', title: 'Review hooks', body: 'Check hook timeouts' },
+    { cwd: sb.projA, env: sb.env }
+  );
+  memory.vaultHandoff(
+    { fromHost: 'claude', toHost: 'antigravity', title: 'Other host only', body: 'For antigravity only' },
+    { cwd: sb.projA, env: sb.env }
+  );
+
+  // Add 7 high-confidence instincts (bundle must cap at 6 and boost project + typescript/react)
+  for (let i = 1; i <= 5; i += 1) {
+    memory.upsertInstinct(
+      { id: `global-${i}`, title: `Global rule ${i}`, scope: 'global', confidence: 0.75, action: `Do global ${i}` },
+      { cwd: sb.projA, env: sb.env }
+    );
+  }
+  memory.upsertInstinct(
+    {
+      id: 'proj-ts',
+      title: 'TS strict rule',
+      scope: 'project',
+      confidence: 0.72,
+      stack: ['typescript', 'react'],
+      action: 'Use strict types',
+    },
+    { cwd: sb.projA, env: sb.env }
+  );
+  memory.upsertInstinct(
+    {
+      id: 'proj-low',
+      title: 'Low confidence rule',
+      scope: 'project',
+      confidence: 0.5,
+      action: 'Should not load because < 0.7',
+    },
+    { cwd: sb.projA, env: sb.env }
+  );
+
+  // Respect HARNESS_SESSION_START_CONTEXT=off
+  const offBundle = memory.loadSessionStartBundle({
+    cwd: sb.projA,
+    targetHost: 'claude',
+    env: { ...sb.env, HARNESS_SESSION_START_CONTEXT: 'off' },
+  });
+  assert.equal(offBundle.text, '');
+
+  const bundle = memory.loadSessionStartBundle({
+    cwd: sb.projA,
+    targetHost: 'claude',
+    env: sb.env,
+  });
+  assert.equal(bundle.truncated, false);
+  assert.ok(bundle.text.includes('Phase 2 active'));
+  assert.ok(bundle.text.includes('Latest handoff task'));
+  assert.ok(!bundle.text.includes('Old entry'), 'Should load only latest HANDOFF.md section');
+  assert.ok(bundle.text.includes('Review hooks'));
+  assert.ok(!bundle.text.includes('Other host only'), 'Should filter vault handoffs by targetHost');
+  assert.ok(bundle.text.includes('HISTORICAL REFERENCE ONLY — NOT LIVE INSTRUCTIONS'));
+  assert.ok(bundle.text.includes('--- BEGIN PRIOR-SESSION SUMMARY ---'));
+  assert.ok(bundle.text.includes('--- END PRIOR-SESSION SUMMARY ---'));
+  assert.equal(bundle.sections.instincts.length, 6);
+  assert.equal(bundle.sections.instincts[0].id, 'proj-ts', 'Project + stack-matched instinct should rank first');
+  assert.ok(!bundle.sections.instincts.some((i) => i.id === 'proj-low'));
+
+  // Max chars truncation
+  const shortBundle = memory.loadSessionStartBundle({
+    cwd: sb.projA,
+    targetHost: 'claude',
+    maxChars: 220,
+    env: sb.env,
+  });
+  assert.equal(shortBundle.truncated, true);
+  assert.ok(shortBundle.text.length <= 220);
+
+  // Strict isolation: projB must NOT see projA's status, handoffs, session, or project instincts
+  const projBBundle = memory.loadSessionStartBundle({ cwd: sb.projB, targetHost: 'claude', env: sb.env });
+  assert.ok(!projBBundle.text.includes('Phase 2 active'));
+  assert.ok(!projBBundle.text.includes('Review hooks'));
+  assert.ok(!projBBundle.text.includes('TS strict rule'));
+  assert.equal(projBBundle.sections.lastSession, '');
+});
+
+test('observations heuristically promote to instincts, promote to global, and prune stale entries', (t) => {
+  const sb = makeSandbox(t);
+  memory.recordObservation({
+    cwd: sb.projA,
+    sessionId: 's1',
+    type: 'guard-hit',
+    summary: 'Empty catch block detected',
+    detail: { ruleId: 'SF01', fixHint: 'Log error with context' },
+    env: sb.env,
+  });
+  // Single occurrence should NOT create an instinct
+  let evalRes = memory.evaluateSessionObservations({ cwd: sb.projA, sessionId: 's1', env: sb.env });
+  assert.equal(evalRes.instincts.length, 0);
+
+  // Second occurrence promotes to tentative project instinct (0.4..0.7)
+  memory.recordObservation({
+    cwd: sb.projA,
+    sessionId: 's1',
+    type: 'guard-hit',
+    summary: 'Empty catch block detected',
+    detail: { ruleId: 'SF01', fixHint: 'Log error with context' },
+    env: sb.env,
+  });
+  evalRes = memory.evaluateSessionObservations({ cwd: sb.projA, sessionId: 's1', env: sb.env });
+  assert.equal(evalRes.instincts.length, 1);
+  const inst = evalRes.instincts[0];
+  assert.equal(inst.scope, 'project');
+  assert.ok(inst.confidence >= 0.4 && inst.confidence <= 0.7);
+
+  // Single project < 0.8 -> autoEligible false
+  const lowPromo = memory.promoteInstinct(inst.id, { cwd: sb.projA, env: sb.env });
+  assert.equal(lowPromo.promoted, true);
+  assert.equal(lowPromo.autoEligible, false);
+
+  // Seen in 2+ projects -> autoEligible true
+  memory.upsertInstinct(
+    { id: 'shared-rule', title: 'Shared rule', scope: 'project', confidence: 0.55, action: 'Check null' },
+    { cwd: sb.projA, env: sb.env }
+  );
+  memory.upsertInstinct(
+    { id: 'shared-rule', title: 'Shared rule', scope: 'project', confidence: 0.55, action: 'Check null' },
+    { cwd: sb.projB, env: sb.env }
+  );
+  const crossPromo = memory.promoteInstinct('shared-rule', { cwd: sb.projA, env: sb.env });
+  assert.equal(crossPromo.autoEligible, true);
+
+  // Backdate and prune
+  const backdate = new Date(Date.now() - 40 * 86400 * 1000);
+  fs.utimesSync(inst.filePath, backdate, backdate);
+  const pruneRes = memory.pruneInstincts({ maxAgeDays: 30, cwd: sb.projA, env: sb.env });
+  assert.ok(pruneRes.pruned.includes(inst.id));
+  assert.equal(pruneRes.kept, 1);
+});
+
+test('vault save rejects secrets, isolates projects, searches, handoffs, and runs doctor', (t) => {
+  const sb = makeSandbox(t);
+  assert.throws(
+    () =>
+      memory.vaultSave(
+        { title: 'Leak', body: `key = ${['sk', 'ant', 'api03', '1234567890abcdef'].join('-')}`, scope: 'project' },
+        { cwd: sb.projA, env: sb.env }
+      ),
+    /^Error: SECRET_DETECTED:/
+  );
+
+  const savedA = memory.vaultSave(
+    {
+      title: 'Auth architecture decision',
+      body: 'Use JWT cookies for web sessions.',
+      kind: 'decision',
+      scope: 'project',
+      tags: ['auth', 'security'],
+    },
+    { cwd: sb.projA, env: sb.env }
+  );
+  const savedUser = memory.vaultSave(
+    {
+      title: 'Personal style note',
+      body: 'Prefer small CommonJS modules.',
+      kind: 'note',
+      scope: 'user',
+    },
+    { cwd: sb.projA, env: sb.env }
+  );
+
+  const foundA = memory.vaultSearch('JWT', { cwd: sb.projA, env: sb.env });
+  assert.equal(foundA.length, 1);
+  assert.equal(foundA[0].id, savedA.id);
+
+  // Project B cannot search or read Project A's project-scoped vault entry
+  assert.equal(memory.vaultSearch('JWT', { cwd: sb.projB, env: sb.env }).length, 0);
+  assert.equal(memory.vaultRead(savedA.id, { cwd: sb.projB, env: sb.env }), null);
+  assert.equal(memory.vaultRead(savedUser.id, { cwd: sb.projB, env: sb.env }).id, savedUser.id);
+
+  // Handoff + appendDocsHandoff
+  const handoffRes = memory.vaultHandoff(
+    {
+      fromHost: 'claude',
+      toHost: 'codex',
+      title: 'Finish CLI',
+      body: 'Run doctor after install',
+      appendDocsHandoff: true,
+    },
+    { cwd: sb.projA, env: sb.env }
+  );
+  assert.ok(fs.existsSync(handoffRes.docsHandoffPath));
+  assert.ok(fs.readFileSync(handoffRes.docsHandoffPath, 'utf8').includes('Finish CLI'));
+
+  // Healthy doctor
+  const healthy = memory.vaultDoctor({ cwd: sb.projA, env: sb.env });
+  assert.equal(healthy.ok, true);
+  assert.equal(healthy.stats.projectVaultCount, 2);
+  assert.equal(healthy.stats.userVaultCount, 1);
+
+  // Inject corrupted file and confirm doctor catches it
+  const badPath = path.join(path.dirname(savedA.filePath), 'corrupted.md');
+  fs.writeFileSync(badPath, `no frontmatter\n${['AKIA', '1234567890ABCDEF'].join('')}\n`);
+  const unhealthy = memory.vaultDoctor({ cwd: sb.projA, env: sb.env });
+  assert.equal(unhealthy.ok, false);
+  assert.ok(unhealthy.issues.length >= 2);
+});
+
+test('findPotentialSecrets & redactPotentialSecrets handle JWT, Slack, generic secrets, and placeholders', () => {
+  const jwt = ['eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9', 'eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFsaWNlIn0', 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'].join('.');
+  const slack = ['xoxb', '123456789012', '1234567890123', 'AbCdEfGhIjKlMnOpQrStUvWx'].join('-');
+  const genericA = ['api', 'key'].join('_') + '="' + ['prod', 'live', '9876543210abcdef'].join('_') + '"';
+  const genericB = `{"${['pass', 'word'].join('')}": "${['Super', 'SecretValue123456'].join('')}"}`;
+  const sample = [
+    `JWT_TOKEN=${jwt}`,
+    `SLACK_BOT=${slack}`,
+    genericA,
+    genericB,
+    'API_KEY=your-api-key-here',
+    'SECRET=xxxxxxxxxxxxxxxxxxxx',
+    'TOKEN=example_token_12345678',
+    'PASSWD=placeholder_value_999',
+  ].join('\n');
+
+  const hits = memory.findPotentialSecrets(sample);
+  const kinds = hits.map((h) => h.kind);
+  assert.ok(kinds.includes('jwt_token'));
+  assert.ok(kinds.includes('slack_token'));
+  assert.equal(hits.filter((h) => h.kind === 'generic_secret').length, 2);
+  assert.equal(hits.find((h) => h.line === 5), undefined, 'your-api-key-here placeholder must be ignored');
+  assert.equal(hits.find((h) => h.line === 6), undefined, 'xxxx placeholder must be ignored');
+  assert.equal(hits.find((h) => h.line === 7), undefined, 'example placeholder must be ignored');
+  assert.equal(hits.find((h) => h.line === 8), undefined, 'placeholder keyword must be ignored');
+
+  const redacted = memory.redactPotentialSecrets(sample);
+  assert.ok(redacted.includes('[REDACTED:jwt_token]'));
+  assert.ok(redacted.includes('[REDACTED:slack_token]'));
+  assert.ok(redacted.includes('api_key="[REDACTED:generic_secret]"'));
+  assert.ok(redacted.includes('{"password": "[REDACTED:generic_secret]"}'));
+  assert.ok(redacted.includes('API_KEY=your-api-key-here'));
+  assert.ok(redacted.includes('SECRET=xxxxxxxxxxxxxxxxxxxx'));
+});
+
+test('instincts normalize paths/lines/literals, extract bracketed ruleIds, and mature past 0.7 up to 0.95', (t) => {
+  const sb = makeSandbox(t);
+  const files = [
+    '/tmp/repo/src/auth.js:12:4',
+    '/tmp/repo/lib/db.ts:88:1',
+    './core/worker.js:5',
+    '../utils/parser.py:210:9',
+  ];
+
+  // Bracketed [H08] across 4 different files/lines/quoted literals -> collapses into 1 instinct at confidence 0.80
+  files.forEach((f, idx) => {
+    memory.recordObservation({
+      cwd: sb.projA,
+      sessionId: 's-norm',
+      type: 'guard-block',
+      summary: `Guard blocked Edit: [H08 GateGuard] Existing file "${f}" not read before edit attempt #${idx + 1}`,
+      detail: { toolName: 'Edit', filePath: f },
+      env: sb.env,
+    });
+  });
+
+  // Unbracketed tool-failure across 6 different paths/lines/numbers -> collapses and caps at 0.95
+  for (let i = 1; i <= 6; i += 1) {
+    memory.recordObservation({
+      cwd: sb.projA,
+      sessionId: 's-norm',
+      type: 'tool-failure',
+      summary: `Bash failed in src/mod${i}/run.js:${i * 10}:${i} with exit code ${100 + i} for "cmd-${i}"`,
+      detail: { toolName: 'Bash' },
+      env: sb.env,
+    });
+  }
+
+  const evalRes = memory.evaluateSessionObservations({ cwd: sb.projA, sessionId: 's-norm', env: sb.env });
+  assert.equal(evalRes.instincts.length, 2);
+
+  const h08Inst = evalRes.instincts.find((i) => i.title.includes('H08'));
+  const bashInst = evalRes.instincts.find((i) => !i.title.includes('H08'));
+  assert.ok(h08Inst, 'Expected bracketed [H08] observations to collapse into one instinct');
+  assert.equal(h08Inst.seenCount, 4);
+  assert.equal(h08Inst.confidence, 0.8);
+
+  assert.ok(bashInst, 'Expected normalized tool-failure observations to collapse into one instinct');
+  assert.equal(bashInst.seenCount, 6);
+  assert.equal(bashInst.confidence, 0.95);
+
+  const bundle = memory.loadSessionStartBundle({ cwd: sb.projA, targetHost: 'claude', env: sb.env });
+  assert.ok(bundle.sections.instincts.some((i) => i.id === h08Inst.id));
+  assert.ok(bundle.sections.instincts.some((i) => i.id === bashInst.id));
+});
+
+test('vaultAckHandoff supports exact id, unique prefix, ambiguity rejection, --all, and project isolation', (t) => {
+  const sb = makeSandbox(t);
+  const h1 = memory.vaultHandoff(
+    { fromHost: 'codex', toHost: 'claude', title: 'Alpha task', body: 'Check alpha' },
+    { cwd: sb.projA, env: sb.env }
+  );
+  const h2 = memory.vaultHandoff(
+    { fromHost: 'claude', toHost: 'antigravity', title: 'Alpha second', body: 'Check second' },
+    { cwd: sb.projA, env: sb.env }
+  );
+  const h3 = memory.vaultHandoff(
+    { fromHost: 'codex', toHost: 'claude', title: 'Unique gamma', body: 'Check gamma' },
+    { cwd: sb.projA, env: sb.env }
+  );
+  const otherProjHandoff = memory.vaultHandoff(
+    { fromHost: 'codex', toHost: 'claude', title: 'Other project', body: 'Do not ack' },
+    { cwd: sb.projB, env: sb.env }
+  );
+
+  // Ambiguous prefix (both h1 & h2 start with YYYYMMDD-alpha-)
+  const datePrefix = h1.id.slice(0, 14);
+  const ambig = memory.vaultAckHandoff(datePrefix, { cwd: sb.projA, env: sb.env });
+  assert.equal(ambig.ok, false);
+  assert.equal(ambig.updatedCount, 0);
+  assert.match(ambig.error, /Ambiguous/i);
+
+  // Missing ID
+  const missing = memory.vaultAckHandoff('non-existent-id', { cwd: sb.projA, env: sb.env });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.updatedCount, 0);
+
+  // Path traversal rejected cleanly
+  const traversal = memory.vaultAckHandoff('../escape', { cwd: sb.projA, env: sb.env });
+  assert.equal(traversal.ok, false);
+
+  // Unique prefix match (h3 has unique title slug)
+  const uniquePrefix = h3.id.slice(0, 20);
+  const ackUnique = memory.vaultAckHandoff(uniquePrefix, { cwd: sb.projA, env: sb.env });
+  assert.equal(ackUnique.ok, true);
+  assert.equal(ackUnique.updatedCount, 1);
+  assert.deepEqual(ackUnique.updatedIds, [h3.id]);
+  const readH3 = memory.vaultRead(h3.id, { cwd: sb.projA, env: sb.env });
+  assert.equal(readH3.status, 'acknowledged');
+  assert.ok(readH3.acknowledgedAt);
+
+  // Exact ID match on h1
+  const ackExact = memory.vaultAckHandoff(h1.id, { cwd: sb.projA, env: sb.env });
+  assert.equal(ackExact.ok, true);
+  assert.deepEqual(ackExact.updatedIds, [h1.id]);
+
+  // Already acknowledged exact ID returns clean ok:false
+  const ackAgain = memory.vaultAckHandoff(h1.id, { cwd: sb.projA, env: sb.env });
+  assert.equal(ackAgain.ok, false);
+
+  // --all acknowledges remaining pending (h2) in projA without touching projB
+  const ackAll = memory.vaultAckHandoff('--all', { cwd: sb.projA, env: sb.env });
+  assert.equal(ackAll.ok, true);
+  assert.equal(ackAll.updatedCount, 1);
+  assert.deepEqual(ackAll.updatedIds, [h2.id]);
+  assert.equal(memory.vaultRead(otherProjHandoff.id, { cwd: sb.projB, env: sb.env }).status, 'pending');
+
+  // Acknowledged handoffs do not appear in SessionStart bundle
+  const bundle = memory.loadSessionStartBundle({ cwd: sb.projA, targetHost: 'claude', env: sb.env });
+  assert.equal(bundle.sections.handoffs, '');
+});
+
+test('readTranscriptUsage tracks compactionCount, resets pre-compaction tokens, uses modelHint, and filters >14d vault handoffs', (t) => {
+  const sb = makeSandbox(t);
+
+  // 1. Claude transcript with compact_boundary + modelHint
+  const claudeCompactFile = path.join(sb.root, 'claude-compact.jsonl');
+  fs.writeFileSync(
+    claudeCompactFile,
+    [
+      JSON.stringify({
+        type: 'assistant',
+        message: { usage: { input_tokens: 90000 } },
+      }),
+      JSON.stringify({ type: 'system', subtype: 'compact_boundary' }),
+      JSON.stringify({
+        type: 'assistant',
+        message: { usage: { input_tokens: 3500, cache_read_input_tokens: 1500 } },
+      }),
+    ].join('\n')
+  );
+  const claudeRes = memory.readTranscriptUsage(claudeCompactFile, { modelHint: 'claude-sonnet-4-5[1m]' });
+  assert.equal(claudeRes.compactionCount, 1);
+  assert.equal(claudeRes.contextTokens, 5000);
+  assert.equal(claudeRes.inputTokens, 5000);
+  assert.equal(claudeRes.windowTokens, 1000000);
+  assert.equal(claudeRes.estimatedContextWindow, 1000000);
+  assert.equal(claudeRes.usedRatio, 0.005);
+  assert.equal(claudeRes.model, 'claude-sonnet-4-5[1m]');
+
+  // 2. Antigravity transcript with <CONTEXT_SUMMARY> resetting fallbackBytes
+  const agyCompactFile = path.join(sb.root, 'agy-compact.jsonl');
+  fs.writeFileSync(
+    agyCompactFile,
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'a'.repeat(40000) }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: '<CONTEXT_SUMMARY>Compacted</CONTEXT_SUMMARY>' }),
+      JSON.stringify({ step_index: 2, type: 'USER_INPUT', content: 'b'.repeat(400) }),
+    ].join('\n')
+  );
+  const agyRes = memory.readTranscriptUsage(agyCompactFile, { modelHint: 'gemini-2.5-pro' });
+  assert.equal(agyRes.compactionCount, 1);
+  assert.ok(agyRes.contextTokens < 500, `Expected post-compaction fallback tokens < 500, got ${agyRes.contextTokens}`);
+  assert.equal(agyRes.windowTokens, 1000000);
+
+  // 3. Codex transcript with context_compacted right at end -> 0 post-compaction tokens
+  const codexCompactFile = path.join(sb.root, 'codex-compact.jsonl');
+  fs.writeFileSync(
+    codexCompactFile,
+    [
+      JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 50000 } } } }),
+      JSON.stringify({ type: 'event_msg', payload: { type: 'context_compacted' } }),
+    ].join('\n')
+  );
+  const codexRes = memory.readTranscriptUsage(codexCompactFile);
+  assert.equal(codexRes.compactionCount, 1);
+  assert.equal(codexRes.contextTokens, 0);
+
+  // 4. Filter out pending vault handoffs older than 14 days
+  const freshH = memory.vaultHandoff(
+    { fromHost: 'codex', toHost: 'claude', title: 'Fresh handoff', body: 'Still relevant' },
+    { cwd: sb.projA, env: sb.env }
+  );
+  const staleH = memory.vaultHandoff(
+    { fromHost: 'codex', toHost: 'claude', title: 'Stale handoff', body: 'Two weeks old' },
+    { cwd: sb.projA, env: sb.env }
+  );
+  const sixteenDaysAgo = new Date(Date.now() - 16 * 86400 * 1000).toISOString();
+  const staleRaw = fs.readFileSync(staleH.filePath, 'utf8')
+    .replace(/createdAt: .*/, `createdAt: ${sixteenDaysAgo}`)
+    .replace(/updatedAt: .*/, `updatedAt: ${sixteenDaysAgo}`);
+  fs.writeFileSync(staleH.filePath, staleRaw, 'utf8');
+
+  const bundle = memory.loadSessionStartBundle({ cwd: sb.projA, targetHost: 'claude', env: sb.env });
+  assert.ok(bundle.text.includes(freshH.title));
+  assert.ok(!bundle.text.includes(staleH.title), 'Stale (>14d) pending handoffs must be filtered out');
+});
+
+test('sessions.js guards against self-feeding compaction prose, parses Antigravity top-level tokens & auto window, and suppresses same-session echo', (t) => {
+  const sb = makeSandbox(t);
+
+  // 1. Prose mentioning <CONTEXT_SUMMARY> in SYSTEM_MESSAGE, GENERIC, or PLANNER_RESPONSE must NOT count;
+  //    real Antigravity CHECKPOINT entry MUST count and reset pre-compaction tokens.
+  const agyLoopFile = path.join(sb.root, 'agy-loop.jsonl');
+  fs.writeFileSync(
+    agyLoopFile,
+    [
+      JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: 'Initial prompt',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'SYSTEM_MESSAGE',
+        content: 'Context includes <CONTEXT_SUMMARY>injected prose</CONTEXT_SUMMARY>',
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'GENERIC',
+        content: '<CONTEXT_SUMMARY>generic note</CONTEXT_SUMMARY>',
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        content: 'We checked <CONTEXT_SUMMARY> marker behavior in sessions.js',
+        input_tokens: 45000,
+        cache_read_tokens: 15000,
+      }),
+      JSON.stringify({
+        step_index: 4,
+        source: 'SYSTEM',
+        type: 'CHECKPOINT',
+        content: '# Resuming from a compaction...',
+      }),
+      JSON.stringify({
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        content: 'Post-checkpoint response',
+        input_tokens: 4200,
+        cache_read_input_tokens: 800,
+        cache_creation_input_tokens: 500,
+      }),
+    ].join('\n')
+  );
+
+  const agyUsage = memory.readTranscriptUsage(agyLoopFile, {
+    modelHint: 'auto',
+    host: 'antigravity',
+    env: sb.env,
+  });
+  assert.equal(agyUsage.compactionCount, 1, 'Only CHECKPOINT must count as compaction');
+  assert.equal(agyUsage.contextTokens, 5500, 'Must read post-checkpoint top-level token fields');
+  assert.equal(agyUsage.windowTokens, 1000000, 'Antigravity + auto modelHint must infer 1M window');
+  assert.equal(agyUsage.windowInferred, true);
+
+  // Carbon & Hydrogen models also infer 1M window
+  const plainFile = path.join(sb.root, 'plain.jsonl');
+  fs.writeFileSync(plainFile, JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' } }));
+  assert.equal(memory.readTranscriptUsage(plainFile, { modelHint: 'carbon-fast', env: sb.env }).windowTokens, 1000000);
+  assert.equal(memory.readTranscriptUsage(plainFile, { modelHint: 'hydrogen-pro', env: sb.env }).windowTokens, 1000000);
+
+  // 2. saveSessionSnapshot forwards modelHint & host, and loadSessionStartBundle suppresses same-session echo
+  fs.mkdirSync(path.join(sb.projA, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(sb.projA, 'docs', 'STATUS.md'), '# STATUS\nActive work');
+
+  const snap = memory.saveSessionSnapshot({
+    cwd: sb.projA,
+    sessionId: 'sess-live-1',
+    transcriptPath: agyLoopFile,
+    trigger: 'stop',
+    modelHint: 'auto',
+    host: 'antigravity',
+    env: sb.env,
+  });
+  const snapText = fs.readFileSync(snap.savedPath, 'utf8');
+  assert.ok(snapText.includes('- model: auto'));
+  assert.ok(snapText.includes('- contextTokens: 5500 / 1000000'));
+
+  const sameSessionBundle = memory.loadSessionStartBundle({
+    cwd: sb.projA,
+    targetHost: 'antigravity',
+    sessionId: 'sess-live-1',
+    env: sb.env,
+  });
+  assert.equal(sameSessionBundle.sections.lastSession, '', 'Same sessionId must skip latest-session.md echo');
+  assert.ok(!sameSessionBundle.text.includes('BEGIN PRIOR-SESSION SUMMARY'));
+  assert.ok(sameSessionBundle.text.includes('Active work'));
+
+  const prefixSessionBundle = memory.loadSessionStartBundle({
+    cwd: sb.projA,
+    targetHost: 'antigravity',
+    sessionId: 'sess-live',
+    env: sb.env,
+  });
+  assert.ok(prefixSessionBundle.sections.lastSession.includes('BEGIN PRIOR-SESSION SUMMARY'), 'Prefix-only match must NOT suppress snapshot');
+});

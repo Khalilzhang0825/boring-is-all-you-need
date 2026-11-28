@@ -1,0 +1,48 @@
+{
+  "name": "boring-is-all-you-need",
+  "version": "4.0.0",
+  "description": "Cross-Host Agent Harness with Governed RSI (Claude Code, Antigravity, Codex, Pi Agent) — zero dependencies, deterministic safety/quality guards, local-first memory, and reproducible evals.",
+  "license": "MIT",
+  "homepage": "https://github.com/Khalilzhang0825/boring-is-all-you-need#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Khalilzhang0825/boring-is-all-you-need.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Khalilzhang0825/boring-is-all-you-need/issues"
+  },
+  "keywords": [
+    "ai-agent",
+    "agent-harness",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "pi-agent",
+    "hooks",
+    "evals",
+    "rsi",
+    "developer-tools"
+  ],
+  "bin": {
+    "harness": "./bin/harness.js",
+    "boring-harness": "./bin/harness.js"
+  },
+  "files": [
+    "bin/",
+    "core/",
+    "adapters/",
+    "evals/",
+    "scripts/",
+    "LICENSE",
+    "README.md",
+    "README.zh-CN.md"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "eval": "node evals/runner.js",
+    "audit:release": "node scripts/release-audit.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

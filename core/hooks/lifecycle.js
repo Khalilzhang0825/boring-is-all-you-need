@@ -1,0 +1,905 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
+const { BRAND_NAME } = require('../constants');
+const { resolveHomeDir } = require('../memory/paths');
+const { isHookEnabled, resolveHookProfile } = require('./lib/flags');
+const {
+  computeToolSignature,
+  pushRecentTool,
+  hasToolLoop,
+  appendUniqueFile,
+  flushPendingContext,
+} = require('./lib/state');
+const { routeSkills } = require('./lib/skill-router');
+
+const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit']);
+const COMPACT_INTERVAL_TOKENS = 60000;
+const FALLBACK_COMPACT_FIRST = 50;
+const FALLBACK_COMPACT_STEP = 25;
+const POST_COMPACT_BANNER = [
+  '[Harness Post-Compaction Recovery]',
+  'Context was just compacted. Prior in-context file reads have been invalidated (GateGuard requires re-reading files before editing).',
+  'Before proceeding: re-read `docs/STATUS.md` and `docs/HANDOFF.md`, and verify `git status`.',
+  formatReplyStatus('已触发上下文压缩，已恢复 STATUS/HANDOFF 并重置读门禁'),
+].join('\n');
+
+function formatReplyStatus(summary) {
+  return `[ReplyStatus — Append this exact single-line blockquote at the end of your final reply]: > 📎 ${summary}`;
+}
+
+function buildContextStats(usage, env = process.env) {
+  const windowTokens = resolveWindowTokens(usage, env);
+  const usedK = Math.round(usage.contextTokens / 1000);
+  const windowK = Math.round(windowTokens / 1000);
+  const usedPct = Math.min(100, Math.round((usage.contextTokens / windowTokens) * 100));
+  const remainingPct = Math.max(0, 100 - usedPct);
+  return { windowTokens, usedK, windowK, usedPct, remainingPct };
+}
+
+function getMemoryApi(options = {}) {
+  return options.memory || require('../memory');
+}
+
+function getUsageTokens(usage) {
+  if (!usage || typeof usage !== 'object') {
+    return 0;
+  }
+  if (Number.isFinite(usage.inputTokens) && usage.inputTokens > 0) {
+    return usage.inputTokens;
+  }
+  if (Number.isFinite(usage.contextTokens) && usage.contextTokens > 0) {
+    return usage.contextTokens;
+  }
+  return 0;
+}
+
+function getTranscriptUsage(event, memory, env = process.env) {
+  if (!event || !event.transcriptPath) {
+    return null;
+  }
+  const usageOpts = { env };
+  if (event.modelName) {
+    usageOpts.modelHint = event.modelName;
+  }
+  if (event.host) {
+    usageOpts.host = event.host;
+  }
+  const usage = memory.readTranscriptUsage(event.transcriptPath, usageOpts);
+  if (!usage || typeof usage !== 'object') {
+    return null;
+  }
+  const tokens = getUsageTokens(usage);
+  const compactionCount = Number.isFinite(usage.compactionCount) ? usage.compactionCount : 0;
+  if (!(tokens > 0) && !(compactionCount > 0)) {
+    return null;
+  }
+  return {
+    ...usage,
+    contextTokens: tokens,
+    inputTokens: Number.isFinite(usage.inputTokens) ? usage.inputTokens : tokens,
+    compactionCount,
+  };
+}
+
+function isPostCompactEnabled(env = process.env) {
+  const opts = { profiles: ['minimal', 'standard', 'strict'], env };
+  return isHookEnabled('session:post-compact', opts) && isHookEnabled('post:compact', opts);
+}
+
+function resolveWindowTokens(usage, env = process.env) {
+  const override = Number(env && env.HARNESS_CONTEXT_WINDOW_TOKENS);
+  if (Number.isFinite(override) && override > 0) {
+    return override;
+  }
+  if (usage && Number.isFinite(usage.windowTokens) && usage.windowTokens > 0) {
+    return usage.windowTokens;
+  }
+  return 200000;
+}
+
+function escapeAppleScriptString(str) {
+  return String(str || '')
+    .replace(/[\r\n\t\x00-\x1f\x7f]/g, ' ')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .slice(0, 200);
+}
+
+function hasCodexNativeNotify(env = process.env) {
+  if (env && env.HARNESS_CODEX_NATIVE_NOTIFY === 'off') return false;
+  if (env && env.HARNESS_CODEX_NATIVE_NOTIFY === '1') return true;
+  const cfgPath = path.join(resolveHomeDir(env), '.codex', 'config.toml');
+  if (!fs.existsSync(cfgPath)) return false;
+  try {
+    const raw = fs.readFileSync(cfgPath, 'utf8');
+    return /^\s*notify\s*=/m.test(raw);
+  } catch {
+    /* intentional: unreadable codex config falls back to assuming no native notify */
+    return false;
+  }
+}
+
+/**
+ * H22 applies only to terminal CLI hosts without a host-level turn notification (Antigravity desktop
+ * IDE and Codex setups with top-level `notify =` are skipped unless `HARNESS_NOTIFY=all`).
+ */
+function shouldSendDesktopNotification(params = {}) {
+  const { env = process.env, platform = process.platform, host = '' } = params;
+  if (platform !== 'darwin') {
+    return false;
+  }
+  if (env.HARNESS_NOTIFY === 'off' || env.NODE_ENV === 'test') {
+    return false;
+  }
+  if (env.HARNESS_NOTIFY === 'all') {
+    return true;
+  }
+  const normalizedHost = String(host || '').toLowerCase();
+  if (normalizedHost === 'antigravity') {
+    return false;
+  }
+  if (normalizedHost === 'codex' && hasCodexNativeNotify(env)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * H22: Best-effort macOS desktop notification on Stop for CLI hosts. Never throws or blocks.
+ */
+function sendDesktopNotification(params = {}) {
+  const {
+    title = BRAND_NAME,
+    message = 'Turn complete',
+    env = process.env,
+    platform = process.platform,
+    host = '',
+    execSyncFn = execFileSync,
+    writeItermFn = null,
+    notify = null,
+  } = params;
+
+  if (!shouldSendDesktopNotification({ env, platform, host })) {
+    return false;
+  }
+
+  if (typeof notify === 'function') {
+    notify({ title, message, env });
+    return true;
+  }
+
+  try {
+    if (env.TERM_PROGRAM === 'iTerm.app') {
+      const cleanMsg = String(message || '').replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 200);
+      const cleanTitle = String(title || '').replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 80);
+      const sequence = `\x1b]9;${cleanTitle}: ${cleanMsg}\x07`;
+      if (typeof writeItermFn === 'function') {
+        writeItermFn(sequence);
+        return true;
+      }
+      try {
+        fs.writeFileSync('/dev/tty', sequence, 'utf8');
+      } catch (ttyErr) {
+        // intentional: fall back to stderr when no controlling tty exists, never write to stdout JSON
+        if (ttyErr && ttyErr.code !== 'ENXIO' && ttyErr.code !== 'ENOENT' && env.HARNESS_DEBUG === '1') {
+          process.stderr.write(`[harness:notify] tty unavailable: ${ttyErr.message}\n`);
+        }
+        process.stderr.write(sequence);
+      }
+      return true;
+    }
+
+    const safeBody = escapeAppleScriptString(message);
+    const safeTitle = escapeAppleScriptString(title);
+    const script = `display notification "${safeBody}" with title "${safeTitle}"`;
+    execSyncFn('osascript', ['-e', script], { timeout: 2000, stdio: 'ignore' });
+    return true;
+  } catch (err) {
+    // intentional: desktop notifications are best-effort and must never fail Stop hooks
+    if (env.HARNESS_DEBUG === '1') {
+      process.stderr.write(`[harness:notify] ignore notification failure: ${err.message}\n`);
+    }
+    return false;
+  }
+}
+
+/**
+ * Reset read-tracking / compaction state and assemble post-compaction recovery banner + bundle.
+ */
+function applyPostCompactionReset(state, event = {}, options = {}) {
+  const env = options.env || process.env;
+  if (state && typeof state === 'object') {
+    state.readFiles = [];
+    state.gatedFiles = [];
+    state.lastCompactBucket = 0;
+    state.preCompactTriggeredAtBucket = 0;
+    state.lastWarnKey = null;
+    state.callsSinceWarn = 0;
+    state.lastRoutedPromptSig = '';
+    if (Number.isFinite(options.compactionCount)) {
+      state.lastSeenCompactionCount = Math.max(0, options.compactionCount);
+    } else {
+      state.lastSeenCompactionCount = (state.lastSeenCompactionCount || 0) + 1;
+    }
+  }
+
+  const memory = getMemoryApi(options);
+  const envMax = Number(env.HARNESS_SESSION_START_MAX_CHARS);
+  const maxChars = Number.isFinite(envMax) && envMax > 0 ? envMax : 8000;
+  const bundleBudget = Math.max(500, maxChars - POST_COMPACT_BANNER.length - 2);
+  const bundle = memory.loadSessionStartBundle({
+    cwd: (event && event.cwd) || process.cwd(),
+    targetHost: (event && event.host) || 'claude',
+    sessionId: (event && event.sessionId) || '',
+    maxChars: bundleBudget,
+    env,
+  });
+
+  const bundleText = bundle && typeof bundle.text === 'string' ? bundle.text.trim() : '';
+  const additionalContext = bundleText
+    ? `${POST_COMPACT_BANNER}\n\n${bundleText}`
+    : POST_COMPACT_BANNER;
+
+  return {
+    banner: POST_COMPACT_BANNER,
+    bundle,
+    additionalContext,
+  };
+}
+
+/**
+ * H01 (and H04 compact recovery when source === 'compact'): Load SessionStart context bundle.
+ */
+function handleSessionStart(event, options = {}) {
+  const env = options.env || process.env;
+  const rawPayload = event && event.rawPayload && typeof event.rawPayload === 'object' ? event.rawPayload : {};
+  const source = (event && (event.source || rawPayload.source || rawPayload.session_source)) || '';
+
+  if (source === 'compact') {
+    if (!isPostCompactEnabled(env)) {
+      return { additionalContext: '', warnings: [] };
+    }
+    const recovery = applyPostCompactionReset(options.state, event, options);
+    return {
+      additionalContext: recovery.additionalContext,
+      warnings: [],
+    };
+  }
+
+  if (!isHookEnabled('H01', { profiles: ['minimal', 'standard', 'strict'], env })) {
+    return { additionalContext: '', warnings: [] };
+  }
+
+  const memory = getMemoryApi(options);
+  const envMax = Number(env.HARNESS_SESSION_START_MAX_CHARS);
+  const maxChars = Number.isFinite(envMax) && envMax > 0 ? envMax : 8000;
+  const bundle = memory.loadSessionStartBundle({
+    cwd: event.cwd || process.cwd(),
+    targetHost: event.host || 'claude',
+    maxChars,
+    env,
+  });
+
+  return {
+    additionalContext: (bundle && bundle.text) || '',
+    warnings: [],
+  };
+}
+
+/**
+ * H04 (Codex / explicit PostCompact): Reset GateGuard read state and inject recovery context.
+ */
+function handlePostCompact(event, options = {}) {
+  const env = options.env || process.env;
+  if (!isPostCompactEnabled(env)) {
+    return { additionalContext: '', warnings: [] };
+  }
+  const recovery = applyPostCompactionReset(options.state, event, options);
+  return {
+    additionalContext: recovery.additionalContext,
+    warnings: [],
+  };
+}
+
+function evaluateSuggestCompact({ usage, state, env, includeReplyStatus = true, allowToolCountFallback = true }) {
+  if (!state || !isHookEnabled('H02', { profiles: ['standard', 'strict'], env })) {
+    return '';
+  }
+
+  if (usage && usage.contextTokens > 0) {
+    const { windowTokens, usedK, windowK, usedPct } = buildContextStats(usage, env);
+    const firstThreshold = windowTokens >= 500000
+      ? 250000
+      : Math.min(160000, Math.round(windowTokens * 0.8));
+
+    if (usage.contextTokens >= firstThreshold) {
+      const bucket = 1 + Math.floor((usage.contextTokens - firstThreshold) / COMPACT_INTERVAL_TOKENS);
+      if (bucket > (state.lastCompactBucket || 0)) {
+        state.lastCompactBucket = bucket;
+        const base = `[SuggestCompact] Context usage ~${usedK}k/${windowK}k tokens (${usedPct}%). Consider syncing docs/STATUS.md and compacting context.`;
+        return includeReplyStatus
+          ? `${base}\n${formatReplyStatus(`上下文水位 ${usedPct}% (${usedK}k/${windowK}k)，建议适时同步 docs/STATUS.md 并压缩`)}`
+          : base;
+      }
+    }
+    return '';
+  }
+
+  if (!allowToolCountFallback) {
+    return '';
+  }
+
+  const count = state.toolCallCount || 0;
+  if (count >= FALLBACK_COMPACT_FIRST) {
+    const bucket = 1 + Math.floor((count - FALLBACK_COMPACT_FIRST) / FALLBACK_COMPACT_STEP);
+    if (bucket > (state.lastCompactBucket || 0)) {
+      state.lastCompactBucket = bucket;
+      const base = `[SuggestCompact] ${count} tool calls reached without compact. Consider syncing docs/STATUS.md and compacting context.`;
+      return includeReplyStatus
+        ? `${base}\n${formatReplyStatus(`工具已调用 ${count} 次未压缩，建议适时同步 docs/STATUS.md 并压缩`)}`
+        : base;
+    }
+  }
+  return '';
+}
+
+function applyPromptContextTelemetry({
+  event,
+  state,
+  memory,
+  env,
+  options,
+  contextParts,
+  warnings,
+  detectCompaction = false,
+}) {
+  const preCompactEnabled = isHookEnabled('session:pre-compact', { profiles: ['minimal', 'standard', 'strict'], env });
+  const postCompactEnabled = isPostCompactEnabled(env);
+  if ((!preCompactEnabled && !postCompactEnabled && !isHookEnabled('H02', { profiles: ['standard', 'strict'], env })) || !state) {
+    return;
+  }
+
+  const usage = getTranscriptUsage(event, memory, env);
+  if (!usage) {
+    return;
+  }
+
+  const currentTokens = usage.inputTokens || 0;
+  const usageCount = Number.isFinite(usage.compactionCount) ? usage.compactionCount : 0;
+
+  if (detectCompaction) {
+    const prevTokens = state.lastContextTokens || 0;
+    const prevCount = state.lastSeenCompactionCount || 0;
+    const countIncreased = usageCount > prevCount;
+    const tokenDropped = prevTokens >= 40000 && currentTokens > 0 && currentTokens <= prevTokens * 0.55;
+
+    if (postCompactEnabled && (countIncreased || tokenDropped)) {
+      const recovery = applyPostCompactionReset(state, event, {
+        ...options,
+        compactionCount: usageCount,
+      });
+      if (recovery.additionalContext) {
+        contextParts.push(recovery.additionalContext);
+      }
+    }
+
+    if (currentTokens > 0) {
+      state.lastContextTokens = currentTokens;
+    } else if (countIncreased) {
+      state.lastContextTokens = 0;
+    }
+    if (usageCount !== (state.lastSeenCompactionCount || 0)) {
+      state.lastSeenCompactionCount = usageCount;
+    }
+  }
+
+  let autoPreCompactEmitted = false;
+  if (preCompactEnabled && usage.contextTokens > 0) {
+    const { usedK, windowK, usedPct, remainingPct } = buildContextStats(usage, env);
+    if (remainingPct > 30) {
+      state.preCompactTriggeredAtBucket = 0;
+    } else if (remainingPct <= 25) {
+      const bucket = Math.max(1, state.lastCompactBucket || 1);
+      if ((state.preCompactTriggeredAtBucket || 0) < bucket) {
+        const snap = memory.saveSessionSnapshot({
+          cwd: event.cwd || process.cwd(),
+          sessionId: event.sessionId || 'default',
+          transcriptPath: event.transcriptPath || '',
+          trigger: 'pre-compact',
+          modelHint: (event && event.modelName) || '',
+          host: (event && event.host) || '',
+          env,
+        });
+        state.preCompactTriggeredAtBucket = bucket;
+        autoPreCompactEmitted = true;
+        const pctRounded = Math.max(0, Math.round(remainingPct));
+        const base = `[AutoPreCompact] Context remaining ~${pctRounded}% (<= 25%); saved pre-compact snapshot${snap && snap.savedPath ? ` at ${snap.savedPath}` : ''}.`;
+        contextParts.push(
+          `${base}\n${formatReplyStatus(`上下文水位 ${usedPct}% (${usedK}k/${windowK}k，剩余 ${pctRounded}%)，已自动保存压缩前快照`)}`
+        );
+        if (snap && snap.statusStaleWarning) {
+          warnings.push(snap.statusStaleWarning);
+        }
+      }
+    }
+  }
+
+  const compactMsg = evaluateSuggestCompact({
+    usage,
+    state,
+    env,
+    includeReplyStatus: !autoPreCompactEmitted,
+    allowToolCountFallback: false,
+  });
+  if (compactMsg) {
+    contextParts.push(compactMsg);
+  }
+}
+
+/**
+ * H07 + H02/H04: Match relevant skills and emit context watermark / auto-save status for UserPromptSubmit.
+ */
+function handleUserPromptSubmit(event, options = {}) {
+  const env = options.env || process.env;
+  const memory = getMemoryApi(options);
+  const contextParts = [];
+  const warnings = [];
+
+  applyPromptContextTelemetry({
+    event,
+    state: options.state,
+    memory,
+    env,
+    options,
+    contextParts,
+    warnings,
+    detectCompaction: false,
+  });
+
+  if (isHookEnabled('H07', { profiles: ['standard', 'strict'], env }) && event.prompt) {
+    const { formatted } = routeSkills(event.prompt, {
+      cwd: event.cwd || process.cwd(),
+      env,
+    });
+    if (formatted) {
+      contextParts.push(formatted);
+    }
+  }
+
+  return {
+    additionalContext: contextParts.join('\n\n'),
+    warnings,
+  };
+}
+
+/**
+ * H04 (fallback) + H02 + H07: PreInvocation flushes pendingContext, checks context <= 25% & H02 watermarks, and routes skills.
+ */
+function handlePreInvocation(event, options = {}) {
+  const env = options.env || process.env;
+  const state = options.state;
+  const memory = getMemoryApi(options);
+  const contextParts = [];
+  const warnings = [];
+
+  if (resolveHookProfile(env) !== 'off' && state) {
+    const flushed = flushPendingContext(state);
+    for (const item of flushed) {
+      contextParts.push(item);
+    }
+  }
+
+  applyPromptContextTelemetry({
+    event,
+    state,
+    memory,
+    env,
+    options,
+    contextParts,
+    warnings,
+    detectCompaction: true,
+  });
+
+  if (isHookEnabled('H07', { profiles: ['standard', 'strict'], env }) && event.prompt) {
+    const trimmedPrompt = String(event.prompt).trim();
+    if (trimmedPrompt) {
+      const promptSig = crypto.createHash('sha256').update(trimmedPrompt).digest('hex').slice(0, 12);
+      if (!state || state.lastRoutedPromptSig !== promptSig) {
+        const { formatted } = routeSkills(event.prompt, {
+          cwd: event.cwd || process.cwd(),
+          env,
+        });
+        if (formatted) {
+          contextParts.push(formatted);
+        }
+        if (state) {
+          state.lastRoutedPromptSig = promptSig;
+        }
+      }
+    }
+  }
+
+  return {
+    additionalContext: contextParts.join('\n\n'),
+    warnings,
+  };
+}
+
+/**
+ * H02: Suggest compact on Edit|Write|MultiEdit using token threshold or tool call count fallback.
+ */
+function handlePreToolUse(event, options = {}) {
+  const env = options.env || process.env;
+  const state = options.state;
+  if (!state || !EDIT_TOOLS.has(event.toolName)) {
+    return { additionalContext: '', warnings: [] };
+  }
+  if (!isHookEnabled('H02', { profiles: ['standard', 'strict'], env })) {
+    return { additionalContext: '', warnings: [] };
+  }
+
+  const memory = getMemoryApi(options);
+  const usage = getTranscriptUsage(event, memory, env);
+  const msg = evaluateSuggestCompact({ usage, state, env, includeReplyStatus: true, allowToolCountFallback: true });
+  return {
+    additionalContext: msg,
+    warnings: [],
+  };
+}
+
+function extractRuleId(guardResult, text = '') {
+  const source = String(
+    text
+    || (guardResult && guardResult.reason)
+    || (guardResult && Array.isArray(guardResult.warnings) && guardResult.warnings[0])
+    || ''
+  );
+  const sfMatch = source.match(/\[(?:H\d+\/)?(SF0[1-4])\]/i);
+  if (sfMatch) {
+    return sfMatch[1].toUpperCase();
+  }
+  if (guardResult && typeof guardResult.ruleId === 'string' && guardResult.ruleId.trim()) {
+    return guardResult.ruleId.trim();
+  }
+  const tagMatch = source.match(/\[(H\d+)(?:\/([^\]]+))?[^\]]*\]/i);
+  if (tagMatch) {
+    return tagMatch[2]
+      ? `${tagMatch[1].toUpperCase()}/${tagMatch[2]}`
+      : tagMatch[1].toUpperCase();
+  }
+  return '';
+}
+
+function recordGuardObservation(event, guardResult, options = {}) {
+  const { env = process.env } = options;
+  if (!guardResult || typeof guardResult !== 'object') {
+    return false;
+  }
+  if (!isHookEnabled('H20', { profiles: ['standard', 'strict'], env })) {
+    return false;
+  }
+
+  const memory = getMemoryApi(options);
+  const cwd = event.cwd || process.cwd();
+  const sessionId = event.sessionId || 'default';
+  const filePath = (event.toolInput && event.toolInput.filePath) || '';
+
+  if (guardResult.decision === 'block') {
+    const ruleId = extractRuleId(guardResult, guardResult.reason) || 'H20';
+    const isSilentFailure = /\bSF0[1-4]\b/i.test(`${ruleId} ${guardResult.reason || ''}`);
+    memory.recordObservation({
+      cwd,
+      sessionId,
+      type: 'guard-block',
+      summary: `Guard blocked ${event.toolName || 'tool'}: ${String(guardResult.reason || '').slice(0, 160)}`,
+      detail: {
+        ruleId,
+        ...(isSilentFailure ? { category: 'silent-failure' } : {}),
+        toolName: event.toolName || '',
+        filePath,
+        reason: String(guardResult.reason || ''),
+      },
+      env,
+    });
+    return true;
+  }
+
+  if (Array.isArray(guardResult.warnings) && guardResult.warnings.length > 0) {
+    const ruleId = extractRuleId(guardResult, guardResult.warnings[0]) || 'H20';
+    const isSilentFailure = /\bSF0[1-4]\b/i.test(`${ruleId} ${guardResult.warnings[0] || ''}`);
+    memory.recordObservation({
+      cwd,
+      sessionId,
+      type: 'guard-warn',
+      summary: `Guard warned on ${event.toolName || 'tool'}: ${String(guardResult.warnings[0]).slice(0, 160)}`,
+      detail: {
+        ruleId,
+        ...(isSilentFailure ? { category: 'silent-failure' } : {}),
+        toolName: event.toolName || '',
+        filePath,
+        warnings: guardResult.warnings,
+      },
+      env,
+    });
+    return true;
+  }
+
+  return false;
+}
+
+function recordPreToolObservation(event, guardResultOrOptions = null, maybeOptions = {}) {
+  let guardResult = guardResultOrOptions;
+  let options = maybeOptions;
+  if (
+    guardResultOrOptions
+    && typeof guardResultOrOptions === 'object'
+    && Object.prototype.hasOwnProperty.call(guardResultOrOptions, 'guardResult')
+  ) {
+    guardResult = guardResultOrOptions.guardResult;
+    options = guardResultOrOptions;
+  }
+  return recordGuardObservation(event, guardResult, options);
+}
+
+function recordPostToolObservation(event, options = {}) {
+  const { env = process.env, guardResult = null } = options;
+  if (!isHookEnabled('H20', { profiles: ['standard', 'strict'], env })) {
+    return;
+  }
+  const memory = getMemoryApi(options);
+  const cwd = event.cwd || process.cwd();
+  const sessionId = event.sessionId || 'default';
+  const filePath = (event.toolInput && event.toolInput.filePath) || '';
+
+  if (event.toolError) {
+    memory.recordObservation({
+      cwd,
+      sessionId,
+      type: 'tool-failure',
+      summary: `${event.toolName || 'tool'} failed: ${String(event.toolError).slice(0, 160)}`,
+      detail: {
+        ruleId: event.toolName ? `H20:${event.toolName}` : 'H20',
+        toolName: event.toolName || '',
+        filePath,
+        error: String(event.toolError).slice(0, 300),
+      },
+      env,
+    });
+    return;
+  }
+
+  if (recordGuardObservation(event, guardResult, options)) {
+    return;
+  }
+
+  if (EDIT_TOOLS.has(event.toolName)) {
+    memory.recordObservation({
+      cwd,
+      sessionId,
+      type: 'file-edit',
+      summary: `Edited ${filePath || 'file'} via ${event.toolName}`,
+      detail: { ruleId: 'H20', toolName: event.toolName, filePath },
+      env,
+    });
+  }
+}
+
+/**
+ * H03 + H20: Context monitor (5/5 loop, >20 sessionEditedFiles scope creep, context pct) and observations.
+ */
+function handlePostToolUse(event, options = {}) {
+  const env = options.env || process.env;
+  const state = options.state;
+  const memory = getMemoryApi(options);
+  const warnings = [];
+
+  if (state) {
+    if (!Array.isArray(state.editedFiles)) state.editedFiles = [];
+    if (!Array.isArray(state.sessionEditedFiles)) state.sessionEditedFiles = [];
+    for (const existingPath of state.editedFiles) {
+      appendUniqueFile(state.sessionEditedFiles, existingPath);
+    }
+    if (EDIT_TOOLS.has(event.toolName) && event.toolInput && event.toolInput.filePath) {
+      const resolvedPath = path.resolve(event.cwd || process.cwd(), event.toolInput.filePath);
+      appendUniqueFile(state.editedFiles, resolvedPath);
+      appendUniqueFile(state.sessionEditedFiles, resolvedPath);
+    }
+  }
+
+  if (state && isHookEnabled('H03', { profiles: ['minimal', 'standard', 'strict'], env })) {
+    const priorCallsSinceWarn = (state.callsSinceWarn || 0) + 1;
+    state.callsSinceWarn = priorCallsSinceWarn;
+
+    const sig = computeToolSignature(event.toolName, event.toolInput);
+    pushRecentTool(state, event.toolName || 'unknown', sig);
+
+    const emittedKeys = [];
+    if (hasToolLoop(state)) {
+      warnings.push(
+        `[Loop Warning] Tool "${event.toolName}" was invoked 5 consecutive times with identical input (${sig}). Stop repeating and change strategy.`
+      );
+      emittedKeys.push(`loop:${event.toolName}:${sig}`);
+    }
+
+    const sessionEditCount = state.sessionEditedFiles.length;
+    if (sessionEditCount > 20) {
+      const canWarnScope = (state.lastScopeWarnLength || 0) === 0
+        || sessionEditCount - state.lastScopeWarnLength >= 5;
+      if (canWarnScope) {
+        warnings.push(
+          `[Scope Creep] ${sessionEditCount} distinct files edited in this session (> 20). Consider committing/checkpointing or updating docs/STATUS.md.`
+        );
+        state.lastScopeWarnLength = sessionEditCount;
+        emittedKeys.push('scope-creep');
+      }
+    }
+
+    const usage = getTranscriptUsage(event, memory, env);
+    if (usage && usage.contextTokens > 0) {
+      state.lastContextTokens = Math.max(state.lastContextTokens || 0, usage.inputTokens || usage.contextTokens);
+      const { usedK, windowK, usedPct, remainingPct } = buildContextStats(usage, env);
+      const pctRounded = Math.round(remainingPct);
+
+      if (remainingPct <= 25) {
+        const key = 'context:critical';
+        if (state.lastWarnKey !== key || priorCallsSinceWarn >= 5) {
+          warnings.push(
+            `[Context CRITICAL] ~${pctRounded}% context remaining. Sync docs/STATUS.md and docs/HANDOFF.md now before compacting.\n` +
+            formatReplyStatus(`上下文告急：已用 ${usedPct}% (${usedK}k/${windowK}k，剩余 ${pctRounded}%)，请立即同步 docs/STATUS.md 与 HANDOFF.md 后压缩`)
+          );
+          emittedKeys.push(key);
+        }
+      } else if (remainingPct <= 35) {
+        const key = 'context:warning';
+        if (state.lastWarnKey !== key || priorCallsSinceWarn >= 5) {
+          warnings.push(
+            `[Context WARNING] ~${pctRounded}% context remaining. Finish the current unit and update docs/STATUS.md.\n` +
+            formatReplyStatus(`上下文偏高：已用 ${usedPct}% (${usedK}k/${windowK}k，剩余 ${pctRounded}%)，建议收尾当前单元并更新 docs/STATUS.md`)
+          );
+          emittedKeys.push(key);
+        }
+      }
+    }
+
+    if (emittedKeys.length > 0) {
+      state.lastWarnKey = emittedKeys[emittedKeys.length - 1];
+      state.callsSinceWarn = 0;
+    }
+  }
+
+  recordPostToolObservation(event, options);
+
+  return {
+    additionalContext: '',
+    warnings,
+  };
+}
+
+/**
+ * H04: Save session snapshot on PreCompact.
+ */
+function handlePreCompact(event, options = {}) {
+  const env = options.env || process.env;
+  const state = options.state;
+  if (!isHookEnabled('H04', { profiles: ['minimal', 'standard', 'strict'], env })) {
+    return { additionalContext: '', warnings: [] };
+  }
+
+  const memory = getMemoryApi(options);
+  const snap = memory.saveSessionSnapshot({
+    cwd: event.cwd || process.cwd(),
+    sessionId: event.sessionId || 'default',
+    transcriptPath: event.transcriptPath || '',
+    trigger: 'pre-compact',
+    modelHint: (event && event.modelName) || '',
+    host: (event && event.host) || '',
+    env,
+  });
+
+  if (state) {
+    state.preCompactTriggeredAtBucket = Math.max(1, state.lastCompactBucket || 1);
+  }
+
+  return {
+    additionalContext: snap && snap.savedPath
+      ? `[PreCompact] Session snapshot saved to ${snap.savedPath}.\n${formatReplyStatus('已触发 PreCompact 并自动保存会话快照')}`
+      : '',
+    warnings: snap && snap.statusStaleWarning ? [snap.statusStaleWarning] : [],
+  };
+}
+
+/**
+ * H05 + H20 + H22: Stop snapshot, heuristic observation evaluation, and macOS notification.
+ */
+function handleStop(event, options = {}) {
+  const env = options.env || process.env;
+  const memory = getMemoryApi(options);
+  const warnings = [];
+  const cwd = event.cwd || process.cwd();
+  const sessionId = event.sessionId || 'default';
+
+  if (isHookEnabled('H05', { profiles: ['minimal', 'standard', 'strict'], env })) {
+    const snap = memory.saveSessionSnapshot({
+      cwd,
+      sessionId,
+      transcriptPath: event.transcriptPath || '',
+      trigger: 'stop',
+      modelHint: (event && event.modelName) || '',
+      host: (event && event.host) || '',
+      env,
+    });
+    if (snap && snap.statusStaleWarning) {
+      warnings.push(snap.statusStaleWarning);
+    }
+  }
+
+  if (isHookEnabled('H20', { profiles: ['standard', 'strict'], env })) {
+    if (options.guardResult) {
+      recordGuardObservation(event, options.guardResult, options);
+    }
+    // Governed RSI: Stop observes only and never silently activates instincts unless explicitly opted in.
+    if (env.HARNESS_EVOLVE_AUTO_INSTINCT === '1') {
+      memory.evaluateSessionObservations({ cwd, sessionId, env });
+    }
+  }
+
+  if (isHookEnabled('H22', { profiles: ['standard', 'strict'], env })) {
+    sendDesktopNotification({
+      title: BRAND_NAME,
+      message: `Turn complete (${path.basename(cwd)})`,
+      host: event.host || '',
+      env,
+      notify: options.notify,
+    });
+  }
+
+  return {
+    additionalContext: '',
+    warnings,
+  };
+}
+
+/**
+ * H06: Record SessionEnd marker and clean up transient buffers while keeping snapshots.
+ */
+function handleSessionEnd(event, options = {}) {
+  const env = options.env || process.env;
+  const state = options.state;
+  if (!isHookEnabled('H06', { profiles: ['minimal', 'standard', 'strict'], env })) {
+    return { additionalContext: '', warnings: [] };
+  }
+
+  if (state) {
+    state.endedAt = new Date().toISOString();
+    state.recentTools = [];
+    state.pendingContext = [];
+    state.sessionEditedFiles = [];
+    state.lastScopeWarnLength = 0;
+    state.callsSinceWarn = 0;
+    state.lastWarnKey = null;
+  }
+
+  return { additionalContext: '', warnings: [] };
+}
+
+module.exports = {
+  applyPostCompactionReset,
+  handleSessionStart,
+  handleUserPromptSubmit,
+  handlePreInvocation,
+  handlePreToolUse,
+  handlePostToolUse,
+  handlePreCompact,
+  handlePostCompact,
+  handleStop,
+  handleSessionEnd,
+  recordPreToolObservation,
+  recordPostToolObservation,
+  sendDesktopNotification,
+  shouldSendDesktopNotification,
+  escapeAppleScriptString,
+};

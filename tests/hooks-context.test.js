@@ -1,0 +1,1520 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+
+const { isHookEnabled, resolveHookProfile } = require('../core/hooks/lib/flags');
+const {
+  sanitizeSessionId,
+  loadState,
+  saveState,
+  sweepExpiredStates,
+  createDefaultState,
+  getStateFilePath,
+} = require('../core/hooks/lib/state');
+const { routeSkills, loadAvailableSkills } = require('../core/hooks/lib/skill-router');
+const {
+  sendDesktopNotification,
+  shouldSendDesktopNotification,
+  escapeAppleScriptString,
+  applyPostCompactionReset,
+  handlePostCompact,
+  recordPreToolObservation,
+  recordPostToolObservation,
+} = require('../core/hooks/lifecycle');
+const { dispatchEvent, normalizeEvent } = require('../core/hooks/dispatcher');
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function createStubMemory(overrides = {}) {
+  const calls = {
+    loadSessionStartBundle: [],
+    saveSessionSnapshot: [],
+    readTranscriptUsage: [],
+    recordObservation: [],
+    evaluateSessionObservations: [],
+  };
+  const dataDir = overrides.dataDir || makeTempDir('harness-stub-data-');
+
+  const memory = {
+    calls,
+    resolveDataDir(env = process.env) {
+      return (env && env.HARNESS_DATA_DIR) || dataDir;
+    },
+    loadSessionStartBundle(args) {
+      calls.loadSessionStartBundle.push(args);
+      if (overrides.loadSessionStartBundle) {
+        return overrides.loadSessionStartBundle(args);
+      }
+      return {
+        text: 'Mock Session Bundle',
+        sections: { statusDoc: '', handoffs: '', lastSession: '', instincts: '', projectMeta: '' },
+        truncated: false,
+      };
+    },
+    saveSessionSnapshot(args) {
+      calls.saveSessionSnapshot.push(args);
+      if (overrides.saveSessionSnapshot) {
+        return overrides.saveSessionSnapshot(args);
+      }
+      return { savedPath: path.join(dataDir, 'sessions', 'latest-session.md'), statusStaleWarning: '' };
+    },
+    readTranscriptUsage(transcriptPath) {
+      calls.readTranscriptUsage.push(transcriptPath);
+      if (overrides.readTranscriptUsage) {
+        return overrides.readTranscriptUsage(transcriptPath);
+      }
+      return null;
+    },
+    recordObservation(args) {
+      calls.recordObservation.push(args);
+      if (overrides.recordObservation) {
+        return overrides.recordObservation(args);
+      }
+    },
+    evaluateSessionObservations(args) {
+      calls.evaluateSessionObservations.push(args);
+      if (overrides.evaluateSessionObservations) {
+        return overrides.evaluateSessionObservations(args);
+      }
+    },
+  };
+
+  return memory;
+}
+
+function createNoopGuards(overrides = {}) {
+  const allow = { decision: 'allow', reason: '', additionalContext: '', warnings: [] };
+  return {
+    runPreToolGuards: overrides.runPreToolGuards || (() => ({ ...allow })),
+    runPostToolGuards: overrides.runPostToolGuards || (() => ({ ...allow })),
+    runStopGuards: overrides.runStopGuards || (() => ({ ...allow })),
+  };
+}
+
+function baseEnv(dataDir, extra = {}) {
+  return {
+    ...process.env,
+    NODE_ENV: 'test',
+    HARNESS_NOTIFY: 'off',
+    HARNESS_DATA_DIR: dataDir,
+    HARNESS_HOOK_PROFILE: 'standard',
+    HARNESS_DISABLED_HOOKS: '',
+    ...extra,
+  };
+}
+
+test('flags: profile handling and disabling by H-code and canonical ID', () => {
+  assert.equal(resolveHookProfile({}), 'standard');
+  assert.equal(resolveHookProfile({ HARNESS_HOOK_PROFILE: 'STRICT' }), 'strict');
+  assert.equal(resolveHookProfile({ HARNESS_HOOK_PROFILE: 'unknown-mode' }), 'standard');
+
+  assert.equal(isHookEnabled('H01', { env: { HARNESS_HOOK_PROFILE: 'off' } }), false);
+  assert.equal(
+    isHookEnabled('H02', { profiles: ['standard', 'strict'], env: { HARNESS_HOOK_PROFILE: 'minimal' } }),
+    false
+  );
+  assert.equal(
+    isHookEnabled('H01', { profiles: ['minimal', 'standard', 'strict'], env: { HARNESS_HOOK_PROFILE: 'minimal' } }),
+    true
+  );
+
+  // Disabling by short code disables canonical ID too (case-insensitive)
+  const disableCodeEnv = { HARNESS_DISABLED_HOOKS: 'h01, H08' };
+  assert.equal(isHookEnabled('H01', { env: disableCodeEnv }), false);
+  assert.equal(isHookEnabled('session:start', { env: disableCodeEnv }), false);
+  assert.equal(isHookEnabled('pre:gateguard', { env: disableCodeEnv }), false);
+  assert.equal(isHookEnabled('H02', { env: disableCodeEnv }), true);
+
+  // Disabling by canonical ID disables code and that canonical ID, without breaking sibling IDs
+  const disableCanonicalEnv = { HARNESS_DISABLED_HOOKS: 'post:context-monitor, post:silent-failure' };
+  assert.equal(isHookEnabled('H03', { env: disableCanonicalEnv }), false);
+  assert.equal(isHookEnabled('post:context-monitor', { env: disableCanonicalEnv }), false);
+  assert.equal(isHookEnabled('post:silent-failure', { env: disableCanonicalEnv }), false);
+  assert.equal(isHookEnabled('stop:silent-failure', { env: disableCanonicalEnv }), true);
+  assert.equal(isHookEnabled('H15', { env: disableCanonicalEnv }), true);
+  assert.equal(isHookEnabled('H15', { env: { HARNESS_DISABLED_HOOKS: 'post:silent-failure, stop:silent-failure' } }), false);
+});
+
+test('state: atomic save, sanitization, corruption recovery, and 14-day auto-sweep', (t) => {
+  const dataDir = makeTempDir('harness-state-');
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+  const env = baseEnv(dataDir);
+  const resolveDataDir = (e) => e.HARNESS_DATA_DIR;
+
+  assert.equal(sanitizeSessionId('../etc/passwd?a=1'), '___etc_passwd_a_1');
+
+  const initial = loadState('sess/1', { env, resolveDataDir });
+  assert.equal(initial.toolCallCount, 0);
+  assert.deepEqual(initial.recentTools, []);
+
+  initial.toolCallCount = 7;
+  initial.readFiles.push('/tmp/a.js');
+  const savedPath = saveState('sess/1', initial, { env, resolveDataDir });
+  assert.ok(fs.existsSync(savedPath));
+
+  // Verify no stray .tmp files left behind
+  const runtimeFiles = fs.readdirSync(path.dirname(savedPath));
+  assert.equal(runtimeFiles.some((f) => f.endsWith('.tmp')), false);
+
+  const reloaded = loadState('sess/1', { env, resolveDataDir });
+  assert.equal(reloaded.toolCallCount, 7);
+  assert.deepEqual(reloaded.readFiles, ['/tmp/a.js']);
+
+  // Corrupt JSON recovery
+  const corruptFile = getStateFilePath('corrupt-sess', { env, resolveDataDir });
+  fs.writeFileSync(corruptFile, '{bad-json', 'utf8');
+  const recovered = loadState('corrupt-sess', { env, resolveDataDir });
+  assert.equal(recovered.toolCallCount, 0);
+  assert.equal(fs.existsSync(corruptFile), false);
+
+  // 14-day sweep
+  const runtimeDir = path.dirname(savedPath);
+  const oldFile = path.join(runtimeDir, 'expired-session.json');
+  const freshFile = path.join(runtimeDir, 'fresh-session.json');
+  fs.writeFileSync(oldFile, '{}', 'utf8');
+  fs.writeFileSync(freshFile, '{}', 'utf8');
+  const sixteenDaysAgo = new Date(Date.now() - 16 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(oldFile, sixteenDaysAgo, sixteenDaysAgo);
+
+  const swept = sweepExpiredStates(runtimeDir, { excludeFile: 'sess_1.json' });
+  assert.equal(swept, 1);
+  assert.equal(fs.existsSync(oldFile), false);
+  assert.equal(fs.existsSync(freshFile), true);
+  assert.equal(fs.existsSync(savedPath), true);
+});
+
+test('H07 skill-router: matches Chinese and English prompts against fixture and real INDEX.md (<50ms)', (t) => {
+  const tmpDir = makeTempDir('harness-skills-');
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const fixtureIndex = path.join(tmpDir, 'INDEX.md');
+  fs.writeFileSync(
+    fixtureIndex,
+    [
+      '# Skill Vault Index',
+      '',
+      '| Name | Keywords | Scene Tags | Source | Path |',
+      '| --- | --- | --- | --- | --- |',
+      '| sepia | sepia, writing, prose, de-ai, humanize, story | writing, prose, de-ai | fixture | skills/sepia |',
+      '| perf-audit | performance, profiling, benchmark | perf, optimization | fixture | skills/perf-audit |',
+    ].join('\n'),
+    'utf8'
+  );
+
+  const workspaceSkills = path.join(tmpDir, 'ws', '.agents', 'skills', 'custom-browser');
+  fs.mkdirSync(workspaceSkills, { recursive: true });
+  fs.writeFileSync(
+    path.join(workspaceSkills, 'SKILL.md'),
+    [
+      '---',
+      'name: custom-browser',
+      'description: |',
+      '  Automate browser testing and take web screenshots.',
+      '---',
+      '# Custom Browser',
+    ].join('\n'),
+    'utf8'
+  );
+
+  const envFixture = {
+    HARNESS_SKILL_VAULT_INDEX: fixtureIndex,
+    HARNESS_GLOBAL_SKILLS_DIR: 'off',
+  };
+
+  const t0 = performance.now();
+  const zhRes = routeSkills('帮我润色文章去除AI味', { cwd: path.join(tmpDir, 'ws'), env: envFixture });
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 50, `Expected skill-router < 50ms, took ${elapsed.toFixed(2)}ms`);
+  assert.match(zhRes.formatted, /\[SkillHint\] Relevant skills in Vault\/Workspace:/);
+  assert.match(zhRes.formatted, /sepia \(writing, prose, de-ai\)/);
+  assert.doesNotMatch(zhRes.formatted, /custom-browser/);
+
+  const enRes = routeSkills('prose de-ai', { cwd: path.join(tmpDir, 'ws'), env: envFixture });
+  assert.match(enRes.formatted, /sepia/);
+
+  const browserRes = routeSkills('打开浏览器截图网页', { cwd: path.join(tmpDir, 'ws'), env: envFixture });
+  assert.match(browserRes.formatted, /custom-browser/);
+
+  const noneRes = routeSkills('calculate fibonacci sum', { cwd: path.join(tmpDir, 'ws'), env: envFixture });
+  assert.equal(noneRes.formatted, '');
+});
+
+test('H02 suggest-compact: token thresholds (200k & 1M) and toolCallCount fallback (50, +25)', (t) => {
+  const dataDir = makeTempDir('harness-h02-');
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+  let mockUsage = { contextTokens: 150000, windowTokens: 200000 };
+  const memory = createStubMemory({
+    dataDir,
+    readTranscriptUsage: () => mockUsage,
+  });
+  const guards = createNoopGuards();
+  const env = baseEnv(dataDir);
+
+  // Below 160k on 200k window -> silent
+  let res = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 's-token', cwd: dataDir, transcriptPath: '/tmp/t.jsonl', toolName: 'Edit', toolInput: { filePath: 'a.js' } },
+    { env, memory, guards, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.equal(res.additionalContext, '');
+
+  // Cross 160k -> triggers bucket 1
+  mockUsage = { contextTokens: 160000, windowTokens: 200000 };
+  res = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 's-token', cwd: dataDir, transcriptPath: '/tmp/t.jsonl', toolName: 'Edit', toolInput: { filePath: 'a.js' } },
+    { env, memory, guards, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(res.additionalContext, /\[SuggestCompact\]/);
+
+  // Within same 60k bucket -> does not spam
+  mockUsage = { contextTokens: 190000, windowTokens: 200000 };
+  res = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 's-token', cwd: dataDir, transcriptPath: '/tmp/t.jsonl', toolName: 'Write', toolInput: { filePath: 'a.js' } },
+    { env, memory, guards, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.equal(res.additionalContext, '');
+
+  // Cross 160k + 60k = 220k (or via HARNESS_CONTEXT_WINDOW_TOKENS=1000000 testing 250k / 310k)
+  mockUsage = { contextTokens: 240000, windowTokens: 1000000 };
+  res = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 's-1m', cwd: dataDir, transcriptPath: '/tmp/t.jsonl', toolName: 'Edit', toolInput: { filePath: 'a.js' } },
+    { env, memory, guards, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.equal(res.additionalContext, '');
+
+  mockUsage = { contextTokens: 250000, windowTokens: 1000000 };
+  res = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 's-1m', cwd: dataDir, transcriptPath: '/tmp/t.jsonl', toolName: 'Edit', toolInput: { filePath: 'a.js' } },
+    { env, memory, guards, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(res.additionalContext, /250k\/1000k/);
+
+  mockUsage = { contextTokens: 310000, windowTokens: 1000000 };
+  res = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 's-1m', cwd: dataDir, transcriptPath: '/tmp/t.jsonl', toolName: 'MultiEdit', toolInput: { filePath: 'a.js' } },
+    { env, memory, guards, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(res.additionalContext, /310k\/1000k/);
+
+  // Env override HARNESS_CONTEXT_WINDOW_TOKENS overrides transcript window
+  mockUsage = { contextTokens: 160000, windowTokens: 1000000 };
+  res = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 's-override', cwd: dataDir, transcriptPath: '/tmp/t.jsonl', toolName: 'Edit', toolInput: { filePath: 'a.js' } },
+    { env: { ...env, HARNESS_CONTEXT_WINDOW_TOKENS: '200000' }, memory, guards, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(res.additionalContext, /160k\/200k/);
+
+  // Secondary signal: toolCallCount === 50, then 75
+  const noTokenMem = createStubMemory({ dataDir, readTranscriptUsage: () => null });
+  const seedState = createDefaultState('s-count');
+  seedState.toolCallCount = 48;
+  saveState('s-count', seedState, { env, resolveDataDir: noTokenMem.resolveDataDir });
+
+  res = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 's-count', cwd: dataDir, toolName: 'Edit', toolInput: { filePath: 'b.js' } },
+    { env, memory: noTokenMem, guards, resolveDataDir: noTokenMem.resolveDataDir }
+  );
+  assert.equal(res.additionalContext, ''); // count 49
+
+  res = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 's-count', cwd: dataDir, toolName: 'Edit', toolInput: { filePath: 'b.js' } },
+    { env, memory: noTokenMem, guards, resolveDataDir: noTokenMem.resolveDataDir }
+  );
+  assert.match(res.additionalContext, /50 tool calls/); // count 50
+
+  const state74 = loadState('s-count', { env, resolveDataDir: noTokenMem.resolveDataDir });
+  state74.toolCallCount = 74;
+  saveState('s-count', state74, { env, resolveDataDir: noTokenMem.resolveDataDir });
+  res = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 's-count', cwd: dataDir, toolName: 'Write', toolInput: { filePath: 'b.js' } },
+    { env, memory: noTokenMem, guards, resolveDataDir: noTokenMem.resolveDataDir }
+  );
+  assert.match(res.additionalContext, /75 tool calls/);
+});
+
+test('H03 context-monitor: 5/5 loop detection, >20 editedFiles scope creep, and 35%/25% context warnings', (t) => {
+  const dataDir = makeTempDir('harness-h03-');
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+  let mockUsage = null;
+  const memory = createStubMemory({ dataDir, readTranscriptUsage: () => mockUsage });
+  const guards = createNoopGuards();
+  const env = baseEnv(dataDir);
+
+  // 4 identical reads -> no loop warning; 5th identical read -> Loop Warning
+  for (let i = 0; i < 4; i += 1) {
+    const r = dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId: 's-loop', cwd: dataDir, toolName: 'Read', toolInput: { filePath: 'src/app.js' } },
+      { env, memory, guards, resolveDataDir: memory.resolveDataDir }
+    );
+    assert.equal(r.warnings.length, 0);
+  }
+  const loopRes = dispatchEvent(
+    { host: 'claude', eventName: 'PostToolUse', sessionId: 's-loop', cwd: dataDir, toolName: 'Read', toolInput: { filePath: 'src/app.js' } },
+    { env, memory, guards, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.ok(loopRes.warnings.some((w) => w.includes('Loop Warning')));
+
+  // Scope creep (> 20 editedFiles)
+  const scopeState = createDefaultState('s-scope');
+  scopeState.editedFiles = Array.from({ length: 20 }, (_, idx) => `/tmp/file-${idx}.js`);
+  saveState('s-scope', scopeState, { env, resolveDataDir: memory.resolveDataDir });
+
+  const scopeRes = dispatchEvent(
+    { host: 'claude', eventName: 'PostToolUse', sessionId: 's-scope', cwd: dataDir, toolName: 'Edit', toolInput: { filePath: 'file-20.js' } },
+    { env, memory, guards, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.ok(scopeRes.warnings.some((w) => w.includes('Scope Creep')));
+
+  // Context warnings: <=35% WARNING, <=25% CRITICAL + docs/STATUS.md reminder
+  mockUsage = { contextTokens: 132000, windowTokens: 200000 }; // 34% remaining
+  const warnRes = dispatchEvent(
+    { host: 'claude', eventName: 'PostToolUse', sessionId: 's-ctx', cwd: dataDir, transcriptPath: '/tmp/t.jsonl', toolName: 'Read', toolInput: { filePath: 'x.js' } },
+    { env, memory, guards, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.ok(warnRes.warnings.some((w) => w.includes('Context WARNING')));
+
+  mockUsage = { contextTokens: 154000, windowTokens: 200000 }; // 23% remaining
+  const critRes = dispatchEvent(
+    { host: 'claude', eventName: 'PostToolUse', sessionId: 's-ctx', cwd: dataDir, transcriptPath: '/tmp/t.jsonl', toolName: 'Read', toolInput: { filePath: 'y.js' } },
+    { env, memory, guards, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.ok(critRes.warnings.some((w) => w.includes('Context CRITICAL') && w.includes('docs/STATUS.md')));
+});
+
+test('H01, H04, H05, H06, H20, H22, and Antigravity PreInvocation flush', (t) => {
+  const dataDir = makeTempDir('harness-lifecycle-');
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+  let mockUsage = { contextTokens: 160000, windowTokens: 200000 }; // 20% remaining
+  const memory = createStubMemory({
+    dataDir,
+    readTranscriptUsage: () => mockUsage,
+    saveSessionSnapshot: () => ({ savedPath: '/tmp/snap.md', statusStaleWarning: 'docs/STATUS.md appears stale' }),
+  });
+  const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
+
+  // H01 SessionStart
+  const startRes = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 's-life', cwd: dataDir },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.equal(startRes.additionalContext, 'Mock Session Bundle');
+  assert.equal(memory.calls.loadSessionStartBundle[0].maxChars, 8000);
+
+  // H20 PostToolUse records observations on toolError, guard warning, and edit, but not plain Read
+  const guardsWarn = createNoopGuards({
+    runPostToolGuards: () => ({ decision: 'allow', reason: '', additionalContext: '', warnings: ['[H15] possible empty catch'] }),
+  });
+  dispatchEvent(
+    { host: 'antigravity', eventName: 'PostToolUse', sessionId: 's-ag', cwd: dataDir, toolName: 'Edit', toolInput: { filePath: 'app.js' } },
+    { env, memory, guards: guardsWarn, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.equal(memory.calls.recordObservation.length, 1);
+  assert.equal(memory.calls.recordObservation[0].type, 'guard-warn');
+
+  const noOpGuards = createNoopGuards();
+  dispatchEvent(
+    { host: 'antigravity', eventName: 'PostToolUse', sessionId: 's-ag', cwd: dataDir, toolName: 'Read', toolInput: { filePath: 'app.js' } },
+    { env, memory, guards: noOpGuards, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.equal(memory.calls.recordObservation.length, 1);
+
+  dispatchEvent(
+    { host: 'antigravity', eventName: 'PostToolUse', sessionId: 's-ag', cwd: dataDir, toolName: 'Bash', toolInput: { command: 'npm test' }, toolError: 'exit 1' },
+    { env, memory, guards: noOpGuards, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.equal(memory.calls.recordObservation.length, 2);
+  assert.equal(memory.calls.recordObservation[1].type, 'tool-failure');
+
+  // PreInvocation flushes pendingContext from Antigravity PostToolUse AND auto-triggers H04 once when <= 25%
+  const preInv1 = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 's-ag', cwd: dataDir, transcriptPath: '/tmp/t.jsonl', prompt: 'continue' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(preInv1.additionalContext, /\[H15\] possible empty catch/);
+  assert.match(preInv1.additionalContext, /\[AutoPreCompact\]/);
+  assert.equal(memory.calls.saveSessionSnapshot.length, 1);
+  assert.equal(memory.calls.saveSessionSnapshot[0].trigger, 'pre-compact');
+
+  // Second PreInvocation at <= 25% does NOT re-trigger H04 auto-compact or repeat flushed pendingContext
+  const preInv2 = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 's-ag', cwd: dataDir, transcriptPath: '/tmp/t.jsonl', prompt: 'next step' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.equal(preInv2.additionalContext, '');
+  assert.equal(memory.calls.saveSessionSnapshot.length, 1);
+
+  // Explicit PreCompact
+  const preCompactRes = dispatchEvent(
+    { host: 'claude', eventName: 'PreCompact', sessionId: 's-life', cwd: dataDir, transcriptPath: '/tmp/t.jsonl' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(preCompactRes.additionalContext, /Session snapshot saved/);
+  assert.ok(preCompactRes.warnings.includes('docs/STATUS.md appears stale'));
+
+  // Stop (H05 + H20 observe-only under Governed RSI + H22)
+  const stopRes = dispatchEvent(
+    { host: 'claude', eventName: 'Stop', sessionId: 's-life', cwd: dataDir, transcriptPath: '/tmp/t.jsonl' },
+    { env, memory, guards: noOpGuards, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.ok(stopRes.warnings.includes('docs/STATUS.md appears stale'));
+  assert.equal(memory.calls.evaluateSessionObservations.length, 0, 'Governed RSI must not silently auto-promote instincts on Stop');
+
+  // SessionEnd (H06) clears transient buffers & sets endedAt
+  dispatchEvent(
+    { host: 'claude', eventName: 'SessionEnd', sessionId: 's-life', cwd: dataDir },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  const endedState = loadState('s-life', { env, resolveDataDir: memory.resolveDataDir });
+  assert.ok(endedState.endedAt);
+  assert.deepEqual(endedState.recentTools, []);
+  assert.deepEqual(endedState.pendingContext, []);
+
+  // H22 desktop notification: suppressed in test/off, escapes & dispatches safely when enabled
+  assert.equal(sendDesktopNotification({ env: { NODE_ENV: 'test' }, platform: 'darwin' }), false);
+  assert.equal(sendDesktopNotification({ env: { HARNESS_NOTIFY: 'off' }, platform: 'darwin' }), false);
+
+  let itermOut = '';
+  const itermSent = sendDesktopNotification({
+    title: 'Harness',
+    message: 'Done',
+    env: { TERM_PROGRAM: 'iTerm.app' },
+    platform: 'darwin',
+    writeItermFn: (seq) => { itermOut = seq; },
+  });
+  assert.equal(itermSent, true);
+  assert.equal(itermOut, '\x1b]9;Harness: Done\x07');
+
+  let osaArgs = null;
+  const osaSent = sendDesktopNotification({
+    title: 'Harness',
+    message: 'Quote "here"\nline2',
+    env: { TERM_PROGRAM: 'Apple_Terminal' },
+    platform: 'darwin',
+    execSyncFn: (cmd, args) => { osaArgs = { cmd, args }; },
+  });
+  assert.equal(osaSent, true);
+  assert.equal(osaArgs.cmd, 'osascript');
+  assert.match(osaArgs.args[1], /Quote \\"here\\" line2/);
+  assert.equal(escapeAppleScriptString('a"b\\c\nd'), 'a\\"b\\\\c d');
+});
+
+test('dispatcher: guard blocks propagate while lifecycle errors never block', (t) => {
+  const dataDir = makeTempDir('harness-disp-');
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+  const env = baseEnv(dataDir);
+  const brokenMemory = createStubMemory({
+    dataDir,
+    loadSessionStartBundle: () => { throw new Error('simulated vault failure'); },
+    readTranscriptUsage: () => { throw new Error('corrupt transcript'); },
+  });
+
+  // Broken lifecycle telemetry MUST NOT block
+  const startRes = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 's-err', cwd: dataDir },
+    { env, memory: brokenMemory, resolveDataDir: brokenMemory.resolveDataDir }
+  );
+  assert.equal(startRes.decision, 'allow');
+  assert.ok(startRes.warnings.some((w) => w.includes('simulated vault failure')));
+
+  const preRes = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 's-err', cwd: dataDir, transcriptPath: '/tmp/t.jsonl', toolName: 'Edit', toolInput: { filePath: 'a.js' } },
+    { env, memory: brokenMemory, guards: createNoopGuards(), resolveDataDir: brokenMemory.resolveDataDir }
+  );
+  assert.equal(preRes.decision, 'allow');
+
+  // Guard block propagates cleanly
+  const blockingGuards = createNoopGuards({
+    runPreToolGuards: () => ({
+      decision: 'block',
+      reason: 'GateGuard: Read existing file first',
+      additionalContext: '',
+      warnings: [],
+    }),
+  });
+  const blockRes = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 's-block', cwd: dataDir, toolName: 'Edit', toolInput: { filePath: 'existing.js' } },
+    { env, memory: brokenMemory, guards: blockingGuards, resolveDataDir: brokenMemory.resolveDataDir }
+  );
+  assert.equal(blockRes.decision, 'block');
+  assert.match(blockRes.reason, /GateGuard/);
+});
+
+test('integration with real core/memory: SessionStart, transcript threshold, H20 observation->instinct, Stop snapshot', (t) => {
+  const dataDir = makeTempDir('harness-int-data-');
+  const projectDir = makeTempDir('harness-int-proj-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  fs.mkdirSync(path.join(projectDir, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(projectDir, 'docs', 'STATUS.md'), '# STATUS\n- Ready for testing\n', 'utf8');
+  const oldTime = new Date(Date.now() - 60000);
+  fs.utimesSync(path.join(projectDir, 'docs', 'STATUS.md'), oldTime, oldTime);
+
+  const editedSource = path.join(projectDir, 'app.js');
+  fs.writeFileSync(editedSource, 'const x = 1;\n', 'utf8');
+
+  const transcriptPath = path.join(dataDir, 'claude-transcript.jsonl');
+  fs.writeFileSync(
+    transcriptPath,
+    [
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          model: 'claude-sonnet-4-5',
+          usage: { input_tokens: 150000, cache_read_input_tokens: 12000, cache_creation_input_tokens: 0 },
+          content: [{ type: 'tool_use', name: 'Edit', input: { file_path: editedSource } }],
+        },
+      }),
+    ].join('\n'),
+    'utf8'
+  );
+
+  const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
+  const guards = createNoopGuards();
+
+  // 1. Real SessionStart reads docs/STATUS.md
+  const s1 = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 'int-1', cwd: projectDir },
+    { env, guards }
+  );
+  assert.equal(s1.decision, 'allow');
+  assert.match(s1.additionalContext, /Ready for testing/);
+  assert.ok(s1.additionalContext.length <= 8000);
+
+  // 2. Real PreToolUse reads transcript (162k / 200k) -> triggers H02 SuggestCompact
+  const preRes = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 'int-1', cwd: projectDir, transcriptPath, toolName: 'Edit', toolInput: { filePath: editedSource } },
+    { env, guards }
+  );
+  assert.match(preRes.additionalContext, /\[SuggestCompact\]/);
+
+  // 3. Repeated tool errors -> H20 records observations -> Stop evaluates & snapshots
+  for (let i = 0; i < 2; i += 1) {
+    const postRes = dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId: 'int-1', cwd: projectDir, transcriptPath, toolName: 'Bash', toolInput: { command: 'npm test' }, toolError: 'ERR_ASSERTION' },
+      { env, guards }
+    );
+    if (i === 0) {
+      assert.ok(postRes.warnings.some((w) => w.includes('Context CRITICAL')));
+    } else {
+      assert.equal(postRes.warnings.some((w) => w.includes('Context CRITICAL')), false);
+    }
+  }
+
+  const stopRes = dispatchEvent(
+    { host: 'claude', eventName: 'Stop', sessionId: 'int-1', cwd: projectDir, transcriptPath },
+    { env, guards }
+  );
+  assert.equal(stopRes.decision, 'allow');
+  assert.ok(stopRes.warnings.some((w) => w.includes('STATUS.md')));
+
+  // 4. Subsequent SessionStart loads saved prior-session snapshot with Stale-Replay Guard
+  const s2 = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 'int-2', cwd: projectDir },
+    { env, guards }
+  );
+  assert.match(s2.additionalContext, /HISTORICAL REFERENCE ONLY/);
+});
+
+test('integration with real core/hooks/guards + core/memory: GateGuard Read->Edit flow & Stop silent failure gate', (t) => {
+  const dataDir = makeTempDir('harness-full-data-');
+  const projectDir = makeTempDir('harness-full-proj-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  const targetFile = path.join(projectDir, 'index.js');
+  fs.writeFileSync(targetFile, 'function run() { return 1; }\n', 'utf8');
+  const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
+
+  // Unread existing file Edit -> blocked by real GateGuard (H08)
+  const blocked = dispatchEvent(
+    {
+      host: 'claude',
+      eventName: 'PreToolUse',
+      sessionId: 'full-1',
+      cwd: projectDir,
+      toolName: 'Edit',
+      toolInput: { filePath: targetFile, oldString: 'return 1;', newString: 'try { foo(); } catch (e) {}' },
+    },
+    { env }
+  );
+  assert.equal(blocked.decision, 'block');
+
+  // Read updates state.readFiles via PostToolUse -> subsequent Edit allowed
+  dispatchEvent(
+    { host: 'claude', eventName: 'PostToolUse', sessionId: 'full-1', cwd: projectDir, toolName: 'Read', toolInput: { filePath: targetFile } },
+    { env }
+  );
+
+  const allowedEdit = dispatchEvent(
+    {
+      host: 'claude',
+      eventName: 'PreToolUse',
+      sessionId: 'full-1',
+      cwd: projectDir,
+      toolName: 'Edit',
+      toolInput: { filePath: targetFile, oldString: 'return 1;', newString: 'try { foo(); } catch (e) {}' },
+    },
+    { env }
+  );
+  assert.equal(allowedEdit.decision, 'allow');
+
+  // Simulate written file with empty catch -> PostToolUse records editedFiles & warns -> Stop blocks once, allows on iteration 2
+  fs.writeFileSync(targetFile, 'function run() { try { foo(); } catch (e) {} }\n', 'utf8');
+  const postEdit = dispatchEvent(
+    {
+      host: 'claude',
+      eventName: 'PostToolUse',
+      sessionId: 'full-1',
+      cwd: projectDir,
+      toolName: 'Edit',
+      toolInput: { filePath: targetFile, oldString: 'return 1;', newString: 'try { foo(); } catch (e) {}' },
+    },
+    { env }
+  );
+  assert.ok(postEdit.warnings.some((w) => w.includes('SF01')));
+
+  const stop1 = dispatchEvent(
+    { host: 'claude', eventName: 'Stop', sessionId: 'full-1', cwd: projectDir, stopIteration: 1 },
+    { env }
+  );
+  assert.equal(stop1.decision, 'block');
+
+  const stop2 = dispatchEvent(
+    { host: 'claude', eventName: 'Stop', sessionId: 'full-1', cwd: projectDir, stopIteration: 2 },
+    { env }
+  );
+  assert.equal(stop2.decision, 'allow');
+});
+
+test('flags & state: H04 post-compact aliases and extended session state persistence/sanitization', (t) => {
+  const dataDir = makeTempDir('harness-state-v2-');
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+  assert.equal(isHookEnabled('session:post-compact', { env: { HARNESS_HOOK_PROFILE: 'standard' } }), true);
+  assert.equal(isHookEnabled('post:compact', { env: { HARNESS_HOOK_PROFILE: 'standard' } }), true);
+  assert.equal(isHookEnabled('session:post-compact', { env: { HARNESS_DISABLED_HOOKS: 'H04' } }), false);
+  assert.equal(isHookEnabled('post:compact', { env: { HARNESS_DISABLED_HOOKS: 'H04' } }), false);
+  assert.equal(
+    isHookEnabled('session:post-compact', { env: { HARNESS_DISABLED_HOOKS: 'session:pre-compact' } }),
+    true
+  );
+
+  const env = baseEnv(dataDir);
+  const resolveDataDir = (e) => e.HARNESS_DATA_DIR;
+  const defaults = createDefaultState('s-ext');
+  assert.deepEqual(defaults.sessionEditedFiles, []);
+  assert.equal(defaults.lastContextTokens, 0);
+  assert.equal(defaults.lastSeenCompactionCount, 0);
+
+  defaults.sessionEditedFiles.push('/tmp/one.js');
+  defaults.lastContextTokens = 64000;
+  defaults.lastSeenCompactionCount = 2;
+  saveState('s-ext', defaults, { env, resolveDataDir });
+
+  const reloaded = loadState('s-ext', { env, resolveDataDir });
+  assert.deepEqual(reloaded.sessionEditedFiles, ['/tmp/one.js']);
+  assert.equal(reloaded.lastContextTokens, 64000);
+  assert.equal(reloaded.lastSeenCompactionCount, 2);
+
+  // Corrupt numeric values sanitize safely to 0
+  const filePath = getStateFilePath('s-ext', { env, resolveDataDir });
+  const rawObj = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  rawObj.lastContextTokens = -50;
+  rawObj.lastSeenCompactionCount = 'bad';
+  rawObj.sessionEditedFiles = ['valid.js', 42, '', null];
+  fs.writeFileSync(filePath, JSON.stringify(rawObj), 'utf8');
+
+  const sanitized = loadState('s-ext', { env, resolveDataDir });
+  assert.deepEqual(sanitized.sessionEditedFiles, ['valid.js']);
+  assert.equal(sanitized.lastContextTokens, 0);
+  assert.equal(sanitized.lastSeenCompactionCount, 0);
+});
+
+test('post-compaction recovery: Claude SessionStart(compact), Codex PostCompact, and GateGuard re-enforcement', (t) => {
+  const dataDir = makeTempDir('harness-compact-data-');
+  const projectDir = makeTempDir('harness-compact-proj-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  fs.mkdirSync(path.join(projectDir, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(projectDir, 'docs', 'STATUS.md'), '# STATUS\n- Milestone: Phase 2\n', 'utf8');
+  fs.writeFileSync(path.join(projectDir, 'docs', 'HANDOFF.md'), '# HANDOFF\n## Latest\n- Verify git status first\n', 'utf8');
+  const sourceFile = path.join(projectDir, 'module.js');
+  fs.writeFileSync(sourceFile, 'const ok = true;\n', 'utf8');
+
+  const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
+
+  // Verify normalizeEvent preserves source & modelName
+  const norm = normalizeEvent({
+    host: 'claude',
+    eventName: 'SessionStart',
+    rawPayload: { session_source: 'compact', model: 'claude-sonnet-4-5[1m]' },
+  });
+  assert.equal(norm.source, 'compact');
+  assert.equal(norm.modelName, 'claude-sonnet-4-5[1m]');
+
+  // Read file so GateGuard allows editing before compaction
+  dispatchEvent(
+    { host: 'claude', eventName: 'PostToolUse', sessionId: 'c-1', cwd: projectDir, toolName: 'Read', toolInput: { filePath: sourceFile } },
+    { env }
+  );
+  const preCompactEdit = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 'c-1', cwd: projectDir, toolName: 'Edit', toolInput: { filePath: sourceFile } },
+    { env }
+  );
+  assert.equal(preCompactEdit.decision, 'allow');
+
+  // Seed compact bucket & gatedFiles to prove existing state is reset on compact SessionStart
+  const seeded = loadState('c-1', { env });
+  seeded.gatedFiles.push(path.join(projectDir, 'other.js'));
+  seeded.lastCompactBucket = 3;
+  seeded.preCompactTriggeredAtBucket = 3;
+  saveState('c-1', seeded, { env });
+
+  // (a) Claude SessionStart with source: 'compact'
+  const claudeCompact = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 'c-1', cwd: projectDir, source: 'compact' },
+    { env }
+  );
+  assert.match(claudeCompact.additionalContext, /\[Harness Post-Compaction Recovery\]/);
+  assert.match(claudeCompact.additionalContext, /docs\/STATUS\.md/);
+  assert.match(claudeCompact.additionalContext, /docs\/HANDOFF\.md/);
+  assert.match(claudeCompact.additionalContext, /git status/);
+  assert.match(claudeCompact.additionalContext, /Milestone: Phase 2/);
+  assert.match(claudeCompact.additionalContext, /Verify git status first/);
+
+  const afterClaudeCompact = loadState('c-1', { env });
+  assert.deepEqual(afterClaudeCompact.readFiles, []);
+  assert.deepEqual(afterClaudeCompact.gatedFiles, []);
+  assert.equal(afterClaudeCompact.lastCompactBucket, 0);
+  assert.equal(afterClaudeCompact.preCompactTriggeredAtBucket, 0);
+  assert.equal(afterClaudeCompact.lastSeenCompactionCount, 1);
+
+  // GateGuard MUST re-enforce Read before Edit after compaction
+  const blockedAfterCompact = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 'c-1', cwd: projectDir, toolName: 'Edit', toolInput: { filePath: sourceFile } },
+    { env }
+  );
+  assert.equal(blockedAfterCompact.decision, 'block');
+  assert.match(blockedAfterCompact.reason, /GateGuard/);
+
+  // (b) Codex PostCompact gated by H04 / session:post-compact
+  const codexState = createDefaultState('codex-1');
+  codexState.readFiles = [sourceFile];
+  codexState.gatedFiles = [sourceFile];
+  saveState('codex-1', codexState, { env });
+
+  const codexDisabled = handlePostCompact(
+    { host: 'codex', eventName: 'PostCompact', sessionId: 'codex-1', cwd: projectDir },
+    { env: { ...env, HARNESS_DISABLED_HOOKS: 'session:post-compact' }, state: loadState('codex-1', { env }) }
+  );
+  assert.equal(codexDisabled.additionalContext, '');
+
+  const codexRes = dispatchEvent(
+    { host: 'codex', eventName: 'PostCompact', sessionId: 'codex-1', cwd: projectDir },
+    { env }
+  );
+  assert.match(codexRes.additionalContext, /\[Harness Post-Compaction Recovery\]/);
+  assert.match(codexRes.additionalContext, /Milestone: Phase 2/);
+  const afterCodex = loadState('codex-1', { env });
+  assert.deepEqual(afterCodex.readFiles, []);
+  assert.deepEqual(afterCodex.gatedFiles, []);
+
+  // Direct export smoke check for applyPostCompactionReset
+  const directState = createDefaultState('direct-1');
+  directState.readFiles = ['/tmp/stale.js'];
+  const directRecovery = applyPostCompactionReset(directState, { cwd: projectDir, host: 'claude' }, { env });
+  assert.deepEqual(directState.readFiles, []);
+  assert.match(directRecovery.additionalContext, /\[Harness Post-Compaction Recovery\]/);
+});
+
+test('Antigravity PreInvocation compaction detection: compactionCount jump, >=45% token drop, and modelHint forwarding', (t) => {
+  const dataDir = makeTempDir('harness-ag-compact-');
+  const projectDir = makeTempDir('harness-ag-proj-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  fs.mkdirSync(path.join(projectDir, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(projectDir, 'docs', 'STATUS.md'), '# STATUS\n- Ag recovery active\n', 'utf8');
+
+  const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
+  const receivedHints = [];
+  let mockUsage = { inputTokens: 80000, contextTokens: 80000, windowTokens: 1000000, compactionCount: 0 };
+  const memory = createStubMemory({
+    dataDir,
+    loadSessionStartBundle: () => ({
+      text: 'Status: Ag recovery active',
+      sections: { statusDoc: 'Ag recovery active', handoffs: '', lastSession: '', instincts: '', projectMeta: '' },
+      truncated: false,
+    }),
+  });
+  memory.readTranscriptUsage = (tp, opts) => {
+    receivedHints.push({ tp, opts });
+    return mockUsage;
+  };
+
+  // Seed readFiles before compaction
+  const seed = createDefaultState('ag-count');
+  seed.readFiles = ['/tmp/old-read.js'];
+  saveState('ag-count', seed, { env, resolveDataDir: memory.resolveDataDir });
+
+  // Turn 1: baseline 80k tokens, compactionCount 0
+  const t1 = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 'ag-count', cwd: projectDir, transcriptPath: '/tmp/ag.jsonl', modelName: 'gemini-3-pro' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.equal(t1.additionalContext, '');
+  assert.equal(receivedHints[0].opts.modelHint, 'gemini-3-pro');
+  let st = loadState('ag-count', { env, resolveDataDir: memory.resolveDataDir });
+  assert.equal(st.lastContextTokens, 80000);
+  assert.equal(st.lastSeenCompactionCount, 0);
+
+  // Turn 2: compactionCount increments to 1 with inputTokens: 0 right after boundary
+  mockUsage = { inputTokens: 0, contextTokens: 0, windowTokens: 1000000, compactionCount: 1 };
+  const t2 = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 'ag-count', cwd: projectDir, transcriptPath: '/tmp/ag.jsonl', modelName: 'gemini-3-pro' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(t2.additionalContext, /\[Harness Post-Compaction Recovery\]/);
+  assert.match(t2.additionalContext, /Ag recovery active/);
+  st = loadState('ag-count', { env, resolveDataDir: memory.resolveDataDir });
+  assert.deepEqual(st.readFiles, []);
+  assert.equal(st.lastSeenCompactionCount, 1);
+
+  // Turn 3: same compactionCount 1 -> does NOT re-trigger
+  mockUsage = { inputTokens: 12000, contextTokens: 12000, windowTokens: 1000000, compactionCount: 1 };
+  const t3 = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 'ag-count', cwd: projectDir, transcriptPath: '/tmp/ag.jsonl' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.equal(t3.additionalContext, '');
+
+  // Path B: >=45% token drop from >=40k without compactionCount increment
+  const dropSeed = createDefaultState('ag-drop');
+  dropSeed.readFiles = ['/tmp/stale-drop.js'];
+  dropSeed.lastContextTokens = 90000;
+  dropSeed.lastSeenCompactionCount = 0;
+  saveState('ag-drop', dropSeed, { env, resolveDataDir: memory.resolveDataDir });
+
+  mockUsage = { inputTokens: 30000, contextTokens: 30000, windowTokens: 1000000, compactionCount: 0 };
+  const dropRes = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 'ag-drop', cwd: projectDir, transcriptPath: '/tmp/ag.jsonl' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(dropRes.additionalContext, /\[Harness Post-Compaction Recovery\]/);
+  const dropState = loadState('ag-drop', { env, resolveDataDir: memory.resolveDataDir });
+  assert.deepEqual(dropState.readFiles, []);
+  assert.equal(dropState.lastContextTokens, 30000);
+
+  // Follow-up turn at 35k should not re-trigger
+  mockUsage = { inputTokens: 35000, contextTokens: 35000, windowTokens: 1000000, compactionCount: 0 };
+  const noRepeat = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 'ag-drop', cwd: projectDir, transcriptPath: '/tmp/ag.jsonl' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.equal(noRepeat.additionalContext, '');
+
+  // Integration check with real core/memory readTranscriptUsage (<CONTEXT_SUMMARY> boundary)
+  const agTranscript = path.join(dataDir, 'ag-real.jsonl');
+  fs.writeFileSync(
+    agTranscript,
+    [
+      JSON.stringify({ type: 'USER_INPUT', content: 'Initial large task' }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', content: '<CONTEXT_SUMMARY>compacted</CONTEXT_SUMMARY>' }),
+      JSON.stringify({ type: 'USER_INPUT', content: 'Continue after compact' }),
+    ].join('\n'),
+    'utf8'
+  );
+  const realRes = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 'ag-real', cwd: projectDir, transcriptPath: agTranscript, modelName: 'gemini-3-pro' },
+    { env }
+  );
+  assert.match(realRes.additionalContext, /\[Harness Post-Compaction Recovery\]/);
+});
+
+test('H03 multi-turn scope creep: survives Stop editedFiles wipe and clears on SessionEnd', (t) => {
+  const dataDir = makeTempDir('harness-scope-multi-');
+  const projectDir = makeTempDir('harness-scope-proj-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
+  const memory = createStubMemory({ dataDir });
+  const guards = createNoopGuards({
+    runStopGuards: (_evt, opts) => {
+      opts.state.editedFiles = [];
+      return { decision: 'allow', reason: '', additionalContext: '', warnings: [] };
+    },
+  });
+
+  // Turn 1: edit 12 distinct files -> Stop wipes editedFiles
+  for (let i = 0; i < 12; i += 1) {
+    const res = dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId: 'multi-1', cwd: projectDir, toolName: 'Edit', toolInput: { filePath: `file-${i}.js` } },
+      { env, memory, guards, resolveDataDir: memory.resolveDataDir }
+    );
+    assert.equal(res.warnings.some((w) => w.includes('Scope Creep')), false);
+  }
+  dispatchEvent(
+    { host: 'claude', eventName: 'Stop', sessionId: 'multi-1', cwd: projectDir },
+    { env, memory, guards, resolveDataDir: memory.resolveDataDir }
+  );
+  const midState = loadState('multi-1', { env, resolveDataDir: memory.resolveDataDir });
+  assert.deepEqual(midState.editedFiles, []);
+  assert.equal(midState.sessionEditedFiles.length, 12);
+
+  // Turn 2: edit 9 more distinct files -> 21 total -> triggers Scope Creep
+  let scopeWarnings = [];
+  for (let i = 12; i < 21; i += 1) {
+    const res = dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId: 'multi-1', cwd: projectDir, toolName: 'Write', toolInput: { filePath: `file-${i}.js` } },
+      { env, memory, guards, resolveDataDir: memory.resolveDataDir }
+    );
+    if (res.warnings.some((w) => w.includes('Scope Creep'))) {
+      scopeWarnings.push(i);
+    }
+  }
+  assert.deepEqual(scopeWarnings, [20]);
+
+  // Subsequent non-edit Reads do NOT spam Scope Creep
+  for (let r = 0; r < 6; r += 1) {
+    const readRes = dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId: 'multi-1', cwd: projectDir, toolName: 'Read', toolInput: { filePath: `other-${r}.js` } },
+      { env, memory, guards, resolveDataDir: memory.resolveDataDir }
+    );
+    assert.equal(readRes.warnings.some((w) => w.includes('Scope Creep')), false);
+  }
+
+  // Edits 22..25 stay quiet, edit 26 (index 25, +5 from 21) warns once more
+  for (let i = 21; i < 26; i += 1) {
+    const res = dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId: 'multi-1', cwd: projectDir, toolName: 'Edit', toolInput: { filePath: `file-${i}.js` } },
+      { env, memory, guards, resolveDataDir: memory.resolveDataDir }
+    );
+    assert.equal(res.warnings.some((w) => w.includes('Scope Creep')), i === 25);
+  }
+
+  // SessionEnd clears sessionEditedFiles
+  dispatchEvent(
+    { host: 'claude', eventName: 'SessionEnd', sessionId: 'multi-1', cwd: projectDir },
+    { env, memory, guards, resolveDataDir: memory.resolveDataDir }
+  );
+  const ended = loadState('multi-1', { env, resolveDataDir: memory.resolveDataDir });
+  assert.deepEqual(ended.sessionEditedFiles, []);
+  assert.equal(ended.lastScopeWarnLength, 0);
+});
+
+test('H20 observation learning: PreToolUse blocks/warns and PostToolUse preserve detail.ruleId', (t) => {
+  const dataDir = makeTempDir('harness-obs-data-');
+  const projectDir = makeTempDir('harness-obs-proj-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
+  const targetFile = path.join(projectDir, 'existing.js');
+  fs.writeFileSync(targetFile, 'const a = 1;\n', 'utf8');
+
+  // PreToolUse real H10 block-no-verify -> guard-block with ruleId H10
+  const obsMemory = createStubMemory({ dataDir });
+  const h10Res = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 'obs-1', cwd: projectDir, toolName: 'Bash', toolInput: { command: 'git commit --no-verify -m "wip"' } },
+    { env, memory: obsMemory, resolveDataDir: obsMemory.resolveDataDir }
+  );
+  assert.equal(h10Res.decision, 'block');
+  assert.equal(obsMemory.calls.recordObservation.length, 1);
+  assert.equal(obsMemory.calls.recordObservation[0].type, 'guard-block');
+  assert.equal(obsMemory.calls.recordObservation[0].detail.ruleId, 'H10');
+
+  // PreToolUse real H08 GateGuard block -> guard-block with ruleId H08
+  const h08Res = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 'obs-1', cwd: projectDir, toolName: 'Edit', toolInput: { filePath: targetFile } },
+    { env, memory: obsMemory, resolveDataDir: obsMemory.resolveDataDir }
+  );
+  assert.equal(h08Res.decision, 'block');
+  assert.equal(obsMemory.calls.recordObservation.length, 2);
+  assert.equal(obsMemory.calls.recordObservation[1].detail.ruleId, 'H08');
+
+  // Direct unit checks for recordPreToolObservation & recordPostToolObservation ruleId extraction
+  recordPreToolObservation(
+    { cwd: projectDir, sessionId: 'obs-1', toolName: 'Write', toolInput: { filePath: 'notes.md' } },
+    { decision: 'allow', warnings: ['[H12 Doc Warning] ad-hoc doc'] },
+    { env, memory: obsMemory }
+  );
+  assert.equal(obsMemory.calls.recordObservation[2].type, 'guard-warn');
+  assert.equal(obsMemory.calls.recordObservation[2].detail.ruleId, 'H12');
+
+  recordPostToolObservation(
+    { cwd: projectDir, sessionId: 'obs-1', toolName: 'Edit', toolInput: { filePath: 'a.js' } },
+    { env, memory: obsMemory, guardResult: { decision: 'allow', warnings: ['[H15/SF01] a.js:1 (high) empty catch'] } }
+  );
+  assert.equal(obsMemory.calls.recordObservation[3].type, 'guard-warn');
+  assert.equal(obsMemory.calls.recordObservation[3].detail.ruleId, 'SF01');
+
+  recordPostToolObservation(
+    { cwd: projectDir, sessionId: 'obs-1', toolName: 'Bash', toolError: 'exit 1' },
+    { env, memory: obsMemory }
+  );
+  assert.equal(obsMemory.calls.recordObservation[4].type, 'tool-failure');
+  assert.equal(obsMemory.calls.recordObservation[4].detail.ruleId, 'H20:Bash');
+
+  // End-to-end with real core/memory + core/evolve: 4 repeated H10 blocks are observed on Stop without silent activation,
+  // then surface at SessionStart once explicitly proposed & promoted through Eval-Gate.
+  for (let i = 0; i < 4; i += 1) {
+    const b = dispatchEvent(
+      { host: 'claude', eventName: 'PreToolUse', sessionId: 'obs-real', cwd: projectDir, toolName: 'Bash', toolInput: { command: `git commit --no-verify -m "msg-${i}"` } },
+      { env }
+    );
+    assert.equal(b.decision, 'block');
+  }
+  dispatchEvent(
+    { host: 'claude', eventName: 'Stop', sessionId: 'obs-real', cwd: projectDir },
+    { env }
+  );
+  const beforePromote = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 'obs-real-1b', cwd: projectDir },
+    { env }
+  );
+  assert.doesNotMatch(beforePromote.additionalContext, /## Active Instincts/);
+
+  const evolve = require('../core/evolve');
+  const propRes = evolve.generateProposals({ cwd: projectDir, minCount: 2, env });
+  assert.ok(propRes.created.length >= 1);
+  const promoRes = evolve.promoteProposal(propRes.created[0].id, { cwd: projectDir, env });
+  assert.equal(promoRes.promoted, true);
+
+  const nextStart = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 'obs-real-2', cwd: projectDir },
+    { env }
+  );
+  assert.match(nextStart.additionalContext, /## Active Instincts/);
+  assert.match(nextStart.additionalContext, /H10/);
+});
+
+test('Antigravity Stop non-blocking warnings buffer to pendingContext and flush on next PreInvocation', (t) => {
+  const dataDir = makeTempDir('harness-ag-stop-');
+  const projectDir = makeTempDir('harness-ag-stop-proj-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
+  const memory = createStubMemory({
+    dataDir,
+    saveSessionSnapshot: () => ({ savedPath: '/tmp/snap.md', statusStaleWarning: 'docs/STATUS.md appears stale' }),
+  });
+  const warnStopGuards = createNoopGuards({
+    runStopGuards: () => ({ decision: 'allow', reason: '', additionalContext: '', warnings: ['[H15 Warning] medium catch'] }),
+  });
+
+  const stopRes = dispatchEvent(
+    { host: 'antigravity', eventName: 'Stop', sessionId: 'ag-stop', cwd: projectDir },
+    { env, memory, guards: warnStopGuards, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.equal(stopRes.decision, 'allow');
+
+  const preInv = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 'ag-stop', cwd: projectDir, prompt: 'next' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(preInv.additionalContext, /\[H15 Warning\] medium catch/);
+  assert.match(preInv.additionalContext, /docs\/STATUS\.md appears stale/);
+
+  // Flushed once -> second PreInvocation does not repeat
+  const preInv2 = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 'ag-stop', cwd: projectDir, prompt: 'next' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.equal(preInv2.additionalContext, '');
+});
+
+test('skill-router: scans ~/.claude/skills (HARNESS_CLAUDE_SKILLS_DIR), deduplicates, and tolerates missing dir', (t) => {
+  const tmpDir = makeTempDir('harness-claude-skills-');
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const claudeSkillsDir = path.join(tmpDir, 'claude-skills');
+  const globalSkillsDir = path.join(tmpDir, 'global-skills');
+  const wsDir = path.join(tmpDir, 'workspace');
+  const wsSkillsDir = path.join(wsDir, '.agents', 'skills');
+
+  fs.mkdirSync(path.join(claudeSkillsDir, 'claude-only-skill'), { recursive: true });
+  fs.writeFileSync(
+    path.join(claudeSkillsDir, 'claude-only-skill', 'SKILL.md'),
+    '---\nname: claude-only-skill\nkeywords: [playwright, e2e]\ndescription: Run Playwright browser regression checks.\n---\n',
+    'utf8'
+  );
+
+  // Overlapping skill name in claudeSkillsDir and workspace skills -> deduplicated & tags merged
+  fs.mkdirSync(path.join(claudeSkillsDir, 'shared-audit'), { recursive: true });
+  fs.writeFileSync(
+    path.join(claudeSkillsDir, 'shared-audit', 'SKILL.md'),
+    '---\nname: shared-audit\nkeywords: [security]\ntags: [claude-tag]\n---\n',
+    'utf8'
+  );
+  fs.mkdirSync(path.join(wsSkillsDir, 'shared-audit'), { recursive: true });
+  fs.writeFileSync(
+    path.join(wsSkillsDir, 'shared-audit', 'SKILL.md'),
+    '---\nname: shared-audit\nkeywords: [owasp]\ntags: [workspace-tag]\n---\n',
+    'utf8'
+  );
+
+  const env = {
+    HARNESS_SKILL_VAULT_INDEX: 'off',
+    HARNESS_GLOBAL_SKILLS_DIR: globalSkillsDir,
+    HARNESS_CLAUDE_SKILLS_DIR: claudeSkillsDir,
+  };
+
+  const loaded = loadAvailableSkills({ cwd: wsDir, env });
+  const sharedEntries = loaded.filter((s) => s.name === 'shared-audit');
+  assert.equal(sharedEntries.length, 1);
+  assert.ok(sharedEntries[0].keywords.includes('security'));
+  assert.ok(sharedEntries[0].keywords.includes('owasp'));
+
+  const routed = routeSkills('run playwright e2e checks', { cwd: wsDir, env });
+  assert.match(routed.formatted, /claude-only-skill/);
+
+  // Non-existent HARNESS_CLAUDE_SKILLS_DIR does not throw
+  const missingRes = routeSkills('run playwright e2e checks', {
+    cwd: wsDir,
+    env: {
+      HARNESS_SKILL_VAULT_INDEX: 'off',
+      HARNESS_GLOBAL_SKILLS_DIR: path.join(tmpDir, 'nonexistent-global'),
+      HARNESS_CLAUDE_SKILLS_DIR: path.join(tmpDir, 'nonexistent-claude'),
+    },
+  });
+  assert.equal(missingRes.formatted, '');
+});
+
+test('Antigravity dogfooding fixes: SYSTEM_MESSAGE/GENERIC no-op, compactionCount clamp, host/modelHint/sessionId forwarding', (t) => {
+  const dataDir = makeTempDir('harness-ag-dogfood-data-');
+  const projectDir = makeTempDir('harness-ag-dogfood-proj-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  fs.mkdirSync(path.join(projectDir, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(projectDir, 'docs', 'STATUS.md'), '# STATUS\n- Active sprint\n', 'utf8');
+  const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
+
+  // 1. Real transcript with SYSTEM_MESSAGE & GENERIC mentioning <CONTEXT_SUMMARY> does NOT trigger PreInvocation recovery
+  const transcriptPath = path.join(dataDir, 'ag-prose.jsonl');
+  fs.writeFileSync(
+    transcriptPath,
+    [
+      JSON.stringify({ type: 'USER_INPUT', content: 'Check sessions.js' }),
+      JSON.stringify({ type: 'SYSTEM_MESSAGE', content: '<CONTEXT_SUMMARY>injected system text</CONTEXT_SUMMARY>' }),
+      JSON.stringify({ type: 'GENERIC', content: 'Discussing <CONTEXT_SUMMARY> marker in docs' }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'Checking `<CONTEXT_SUMMARY>` handling', input_tokens: 12000 }),
+    ].join('\n'),
+    'utf8'
+  );
+
+  const prosePre = dispatchEvent(
+    {
+      host: 'antigravity',
+      eventName: 'PreInvocation',
+      sessionId: 'ag-dogfood-1',
+      cwd: projectDir,
+      transcriptPath,
+      modelName: 'auto',
+    },
+    { env }
+  );
+  assert.equal(prosePre.additionalContext, '');
+  let st = loadState('ag-dogfood-1', { env });
+  assert.equal(st.lastSeenCompactionCount, 0);
+  assert.equal(st.lastContextTokens, 12000);
+
+  // 2. usageCount < prevCount clamps state.lastSeenCompactionCount downward WITHOUT triggering recovery
+  st.lastSeenCompactionCount = 4;
+  saveState('ag-dogfood-1', st, { env });
+  const clampedPre = dispatchEvent(
+    {
+      host: 'antigravity',
+      eventName: 'PreInvocation',
+      sessionId: 'ag-dogfood-1',
+      cwd: projectDir,
+      transcriptPath,
+      modelName: 'auto',
+    },
+    { env }
+  );
+  assert.equal(clampedPre.additionalContext, '');
+  st = loadState('ag-dogfood-1', { env });
+  assert.equal(st.lastSeenCompactionCount, 0);
+
+  // 3. Stop saves snapshot with host + modelHint; intra-session CHECKPOINT compaction skips echoing own Stop snapshot
+  const stopRes = dispatchEvent(
+    {
+      host: 'antigravity',
+      eventName: 'Stop',
+      sessionId: 'ag-dogfood-1',
+      cwd: projectDir,
+      transcriptPath,
+      modelName: 'auto',
+    },
+    { env }
+  );
+  assert.equal(stopRes.decision, 'allow');
+
+  fs.appendFileSync(
+    transcriptPath,
+    `\n${JSON.stringify({ source: 'SYSTEM', type: 'CHECKPOINT', content: '# Resuming from a compaction' })}\n`,
+    'utf8'
+  );
+  const compactPre = dispatchEvent(
+    {
+      host: 'antigravity',
+      eventName: 'PreInvocation',
+      sessionId: 'ag-dogfood-1',
+      cwd: projectDir,
+      transcriptPath,
+      modelName: 'auto',
+    },
+    { env }
+  );
+  assert.match(compactPre.additionalContext, /\[Harness Post-Compaction Recovery\]/);
+  assert.match(compactPre.additionalContext, /Active sprint/);
+  assert.doesNotMatch(compactPre.additionalContext, /BEGIN PRIOR-SESSION SUMMARY/);
+
+  // 4. Verify host & modelHint forwarding explicitly via stub memory
+  const recorded = { usageOpts: null, bundleOpts: null, snapOpts: [] };
+  const stubMem = createStubMemory({
+    dataDir,
+    loadSessionStartBundle: (args) => {
+      recorded.bundleOpts = args;
+      return { text: 'bundle', sections: {}, truncated: false };
+    },
+    saveSessionSnapshot: (args) => {
+      recorded.snapOpts.push(args);
+      return { savedPath: '/tmp/s.md', statusStaleWarning: '' };
+    },
+  });
+  stubMem.readTranscriptUsage = (_tp, opts) => {
+    recorded.usageOpts = opts;
+    return { inputTokens: 10000, contextTokens: 10000, windowTokens: 1000000, compactionCount: 1 };
+  };
+
+  dispatchEvent(
+    {
+      host: 'antigravity',
+      eventName: 'PreInvocation',
+      sessionId: 'ag-stub-1',
+      cwd: projectDir,
+      transcriptPath: '/tmp/t.jsonl',
+      modelName: 'auto',
+    },
+    { env, memory: stubMem, resolveDataDir: stubMem.resolveDataDir }
+  );
+  assert.equal(recorded.usageOpts.host, 'antigravity');
+  assert.equal(recorded.usageOpts.modelHint, 'auto');
+  assert.equal(recorded.bundleOpts.sessionId, 'ag-stub-1');
+
+  dispatchEvent(
+    {
+      host: 'antigravity',
+      eventName: 'PreCompact',
+      sessionId: 'ag-stub-1',
+      cwd: projectDir,
+      transcriptPath: '/tmp/t.jsonl',
+      modelName: 'auto',
+    },
+    { env, memory: stubMem, resolveDataDir: stubMem.resolveDataDir }
+  );
+  dispatchEvent(
+    {
+      host: 'antigravity',
+      eventName: 'Stop',
+      sessionId: 'ag-stub-1',
+      cwd: projectDir,
+      transcriptPath: '/tmp/t.jsonl',
+      modelName: 'auto',
+    },
+    { env, memory: stubMem, guards: createNoopGuards(), resolveDataDir: stubMem.resolveDataDir }
+  );
+  assert.equal(recorded.snapOpts.length, 2);
+  assert.equal(recorded.snapOpts[0].host, 'antigravity');
+  assert.equal(recorded.snapOpts[0].modelHint, 'auto');
+  assert.equal(recorded.snapOpts[1].host, 'antigravity');
+  assert.equal(recorded.snapOpts[1].modelHint, 'auto');
+});
+
+test('H07 PreInvocation SkillHint deduplication across turns and reset on compaction', (t) => {
+  const dataDir = makeTempDir('harness-h07-dedup-data-');
+  const projectDir = makeTempDir('harness-h07-dedup-proj-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  const skillsDir = path.join(projectDir, '.agents', 'skills');
+  fs.mkdirSync(path.join(skillsDir, 'playwright-e2e'), { recursive: true });
+  fs.writeFileSync(
+    path.join(skillsDir, 'playwright-e2e', 'SKILL.md'),
+    '---\nname: playwright-e2e\nkeywords: [playwright, browser, e2e]\ntags: [testing, browser]\n---\n',
+    'utf8'
+  );
+  fs.mkdirSync(path.join(skillsDir, 'sql-tuning'), { recursive: true });
+  fs.writeFileSync(
+    path.join(skillsDir, 'sql-tuning', 'SKILL.md'),
+    '---\nname: sql-tuning\nkeywords: [postgres, query, index]\ntags: [database, perf]\n---\n',
+    'utf8'
+  );
+
+  const env = baseEnv(dataDir, {
+    HARNESS_SKILL_VAULT_INDEX: 'off',
+    HARNESS_GLOBAL_SKILLS_DIR: 'off',
+    HARNESS_CLAUDE_SKILLS_DIR: 'off',
+  });
+  const memory = createStubMemory({ dataDir });
+
+  // Verify default state field & non-string sanitization
+  assert.equal(createDefaultState('s-def').lastRoutedPromptSig, '');
+
+  // (a) First PreInvocation emits [SkillHint] and persists lastRoutedPromptSig
+  const r1 = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 'dedup-1', cwd: projectDir, prompt: 'run playwright e2e checks' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(r1.additionalContext, /\[SkillHint\].*playwright-e2e/);
+  const sig1 = loadState('dedup-1', { env, resolveDataDir: memory.resolveDataDir }).lastRoutedPromptSig;
+  assert.match(sig1, /^[0-9a-f]{12}$/);
+
+  // Consecutive PreInvocation with same prompt (even with surrounding whitespace) suppresses duplicate [SkillHint]
+  const r2 = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 'dedup-1', cwd: projectDir, prompt: '  run playwright e2e checks\n' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.equal(r2.additionalContext, '');
+
+  // (b) Different prompt re-emits [SkillHint] and updates lastRoutedPromptSig
+  const r3 = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 'dedup-1', cwd: projectDir, prompt: 'optimize postgres query index' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(r3.additionalContext, /\[SkillHint\].*sql-tuning/);
+  const sig2 = loadState('dedup-1', { env, resolveDataDir: memory.resolveDataDir }).lastRoutedPromptSig;
+  assert.notEqual(sig2, sig1);
+
+  // (c) Compaction resets lastRoutedPromptSig so the same prompt re-routes
+  const stBeforeCompact = loadState('dedup-1', { env, resolveDataDir: memory.resolveDataDir });
+  applyPostCompactionReset(stBeforeCompact, { cwd: projectDir, host: 'antigravity' }, { env, memory });
+  assert.equal(stBeforeCompact.lastRoutedPromptSig, '');
+  saveState('dedup-1', stBeforeCompact, { env, resolveDataDir: memory.resolveDataDir });
+
+  const r4 = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 'dedup-1', cwd: projectDir, prompt: 'optimize postgres query index' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(r4.additionalContext, /\[SkillHint\].*sql-tuning/);
+
+  // Also verify intra-PreInvocation compaction reset re-routes the same prompt in the same turn
+  let mockUsage = { inputTokens: 10000, contextTokens: 10000, windowTokens: 1000000, compactionCount: 2 };
+  memory.readTranscriptUsage = () => mockUsage;
+  const r5 = dispatchEvent(
+    {
+      host: 'antigravity',
+      eventName: 'PreInvocation',
+      sessionId: 'dedup-1',
+      cwd: projectDir,
+      transcriptPath: '/tmp/t.jsonl',
+      prompt: 'optimize postgres query index',
+    },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(r5.additionalContext, /\[Harness Post-Compaction Recovery\]/);
+  assert.match(r5.additionalContext, /\[SkillHint\].*sql-tuning/);
+});
+
+test('ReplyStatus surfacing for watermarks/auto-save & H22 CLI-only desktop notification policy', (t) => {
+  const dataDir = makeTempDir('harness-reply-status-');
+  const fakeHome = makeTempDir('harness-notify-home-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  });
+
+  // 1. UserPromptSubmit (Claude/Codex) checks H02 watermark & emits single [ReplyStatus] directive
+  let mockUsage = { inputTokens: 260000, contextTokens: 260000, windowTokens: 1000000, compactionCount: 0 };
+  const memory = createStubMemory({
+    dataDir,
+    readTranscriptUsage: () => mockUsage,
+    saveSessionSnapshot: () => ({ savedPath: path.join(dataDir, 'snap.md'), statusStaleWarning: '' }),
+  });
+  const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
+
+  const promptRes = dispatchEvent(
+    { host: 'claude', eventName: 'UserPromptSubmit', sessionId: 'rs-1', cwd: dataDir, transcriptPath: '/tmp/c.jsonl', prompt: 'hello' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(promptRes.additionalContext, /\[SuggestCompact\]/);
+  assert.match(promptRes.additionalContext, /\[ReplyStatus.*?\]: > 📎 上下文水位 26% \(260k\/1000k\)/);
+
+  // Same bucket on consecutive UserPromptSubmit does not repeat
+  const promptRepeat = dispatchEvent(
+    { host: 'claude', eventName: 'UserPromptSubmit', sessionId: 'rs-1', cwd: dataDir, transcriptPath: '/tmp/c.jsonl', prompt: 'hello 2' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.equal(promptRepeat.additionalContext, '');
+
+  // Crossing <= 25% remaining triggers AutoPreCompact with a single [ReplyStatus] (no duplicate [ReplyStatus] from H02)
+  mockUsage = { inputTokens: 800000, contextTokens: 800000, windowTokens: 1000000, compactionCount: 0 };
+  const autoRes = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 'rs-2', cwd: dataDir, transcriptPath: '/tmp/ag.jsonl', prompt: 'continue' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(autoRes.additionalContext, /\[AutoPreCompact\]/);
+  assert.match(autoRes.additionalContext, /已自动保存压缩前快照/);
+  assert.equal((autoRes.additionalContext.match(/\[ReplyStatus/g) || []).length, 1);
+
+  // 2. H22 desktop notifications: Antigravity skipped; Codex with `notify =` skipped; bare Codex & Claude CLI notify; HARNESS_NOTIFY=all overrides
+  const codexDir = path.join(fakeHome, '.codex');
+  fs.mkdirSync(codexDir, { recursive: true });
+  fs.writeFileSync(path.join(codexDir, 'config.toml'), 'notify = ["echo", "turn-ended"]\n', 'utf8');
+
+  const notifyEnv = { HOME: fakeHome, USERPROFILE: fakeHome, TERM_PROGRAM: 'Apple_Terminal' };
+  assert.equal(shouldSendDesktopNotification({ host: 'antigravity', env: notifyEnv, platform: 'darwin' }), false);
+  assert.equal(shouldSendDesktopNotification({ host: 'codex', env: notifyEnv, platform: 'darwin' }), false);
+  assert.equal(shouldSendDesktopNotification({ host: 'claude', env: notifyEnv, platform: 'darwin' }), true);
+  assert.equal(
+    shouldSendDesktopNotification({ host: 'antigravity', env: { ...notifyEnv, HARNESS_NOTIFY: 'all' }, platform: 'darwin' }),
+    true
+  );
+
+  // Codex without native `notify =` still notifies in bare CLI
+  const bareHome = makeTempDir('harness-bare-codex-');
+  t.after(() => fs.rmSync(bareHome, { recursive: true, force: true }));
+  let sentCount = 0;
+  const sentBareCodex = sendDesktopNotification({
+    host: 'codex',
+    env: { HOME: bareHome, USERPROFILE: bareHome, TERM_PROGRAM: 'Apple_Terminal' },
+    platform: 'darwin',
+    execSyncFn: () => { sentCount += 1; },
+  });
+  assert.equal(sentBareCodex, true);
+  assert.equal(sentCount, 1);
+});

@@ -1,10 +1,5 @@
-.env
-.env.*
-.agent/
-*.log
-node_modules/
-.venv/
 dist/
-build/
-Thumbs.db
+node_modules/
 .DS_Store
+*.log
+CLAUDE.global.preview.md

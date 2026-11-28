@@ -1,0 +1,23 @@
+# HANDOFF
+
+## 2026-11-14 — Harness v2.0.0 Core + Adapter Delivery & Hardening
+
+- Delivered `core/rules/global.core.md`, `core/templates/docs/`, `core/memory/` (Vault, Session snapshots, Instincts, secret scanner, multi-host transcript usage parser), `core/hooks/` (`H01`–`H22`, `SF01`–`SF04`), and `adapters/{claude,antigravity,codex}`.
+- Verified strict Claude Zod & Codex `0.167.0` 8-event schemas, Antigravity `PostToolUse` `{}` + `PreInvocation` flush, compaction recovery, and sandbox `--home` lifecycle (`dry-run` → `apply` → `doctor` → `rollback`).
+
+## 2026-11-15 — Windows Portability & Portable Bundle Exporter
+
+- Added cross-platform `HOME`/`USERPROFILE` resolution, POSIX forward-slash hook commands, CRLF normalization, `adapters/codex/git-pre-commit.cmd`, `win32` case-insensitive path matching, PowerShell/CMD destructive command guards, and `scripts/export-windows-bundle.js`.
+
+## 2026-11-17 — Cross-Host Skill Deduplication & CLI-Only Notification Scoping
+
+- Added `core/skills/dedupe.js`, `harness skills dedupe`, `doctor` duplicate check, `[ReplyStatus]` status echo, and CLI-only `H22` notification scoping.
+
+## 2026-11-28 — Open-Source Release (`boring-is-all-you-need` v4.0.0), Pi Adapter, Governed RSI & Public Evals
+
+- **Completed (Zero changes to host `$HOME`)**:
+  - **Desensitization & OSS Packaging**: Added `core/constants.js` (`boring-is-all-you-need` v4.0.0 / `Boring Harness` / `boring-harness`), neutral bilingual rule packs (`core/rules/global.core.md` EN + `core/rules/global.zh-CN.md` zh-CN via `--rules`), public `package.json`, MIT `LICENSE`, and `.github/workflows/ci.yml`.
+  - **Pi Agent Adapter**: Added `adapters/pi/{hook-entry,manifest}.js` (`--targets pi|all`), wired into `adapters/installer.js` and `bin/harness.js`, and used as the Layer 2 clean-room A/B/C evaluation baseline.
+  - **Governed RSI & Hardening**: Implemented `core/evolve/{cluster,proposals,gate,index}.js` (`Observe → Propose → Eval-Gate → Promote / Rollback`) with payload+evidence secret scanning, ReDoS/warn-FPR/skill-route validation, cross-`cwd` projectHash fidelity, surgical non-clobbering rollback, `harness evolve` CLI (`--tokens`), and HUD RSI telemetry.
+  - **Reproducible Evals**: Built `evals/{pi-cleanroom,scenarios,runner}.js` (29 scenarios, separate Static vs RSI latency, `Bare Pi` vs `Pi + Static Harness` vs `Pi + Harness + Governed RSI`) generating `evals/results/latest.{json,md}`.
+  - **Docs & Audit**: Authored `README.md`, `README.zh-CN.md`, and `scripts/release-audit.js` (`npm run audit:release`).
