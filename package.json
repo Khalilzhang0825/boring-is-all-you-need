@@ -38,7 +38,7 @@
     "README.zh-CN.md"
   ],
   "scripts": {
-    "test": "node --test tests/*.test.js",
+    "test": "node --test",
     "eval": "node evals/runner.js",
     "eval:live": "node evals/live-runner.js",
     "audit:release": "node scripts/release-audit.js"

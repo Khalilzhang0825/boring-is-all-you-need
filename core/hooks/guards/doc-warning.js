@@ -88,7 +88,7 @@ function checkDocWarning(event, options = {}) {
     const ext = path.extname(resolvedPath).toLowerCase();
     if (!DOC_EXTENSIONS.has(ext)) continue;
     if (isAllowedDocTarget(resolvedPath, cwd)) continue;
-    const display = path.relative(cwd, resolvedPath) || resolvedPath;
+    const display = (path.relative(cwd, resolvedPath) || resolvedPath).replace(/\\/g, '/');
     warnings.push(
       `[H12 Doc Warning] Creating ad-hoc doc "${display}" outside docs/. ` +
       'Prefer placing project docs under docs/ or keep temporary notes in os.tmpdir() unless truly needed.'

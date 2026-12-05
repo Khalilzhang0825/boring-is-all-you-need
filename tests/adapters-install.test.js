@@ -13,6 +13,7 @@ const CLAUDE_HOOK_ENTRY = path.join(REPO_ROOT, 'adapters', 'claude', 'hook-entry
 const ANTIGRAVITY_HOOK_ENTRY = path.join(REPO_ROOT, 'adapters', 'antigravity', 'hook-entry.js');
 const CODEX_HOOK_ENTRY = path.join(REPO_ROOT, 'adapters', 'codex', 'hook-entry.js');
 const CODEX_PRE_COMMIT = path.join(REPO_ROOT, 'adapters', 'codex', 'git-pre-commit.sh');
+const CODEX_PRE_COMMIT_CMD = path.join(REPO_ROOT, 'adapters', 'codex', 'git-pre-commit.cmd');
 
 const { handleClaudePayload } = require('../adapters/claude/hook-entry');
 const {
@@ -634,22 +635,32 @@ test('Codex hook-entry covers all 8 native 0.167.0 events, tool normalizations, 
   assert.equal(subOff.status, 0);
   assert.deepEqual(JSON.parse(subOff.stdout), {});
 
-  // Verify git-pre-commit.sh is executable and blocks staged .env in an isolated temp git repo
-  fs.accessSync(CODEX_PRE_COMMIT, fs.constants.X_OK);
-  fs.accessSync(HARNESS_BIN, fs.constants.X_OK);
+  // Verify git-pre-commit wrapper is executable and blocks staged .env in an isolated temp git repo
+  if (process.platform === 'win32') {
+    assert.equal(fs.existsSync(CODEX_PRE_COMMIT_CMD), true);
+  } else {
+    fs.accessSync(CODEX_PRE_COMMIT, fs.constants.X_OK);
+    fs.accessSync(HARNESS_BIN, fs.constants.X_OK);
+  }
 
   const tmpRepo = withTempDir(t, 'harness-git-hook-');
   execFileSync('git', ['init'], { cwd: tmpRepo, stdio: 'ignore' });
   fs.writeFileSync(path.join(tmpRepo, '.env'), 'API_KEY=plain_value\n', 'utf8');
   execFileSync('git', ['add', '.env'], { cwd: tmpRepo, stdio: 'ignore' });
 
-  const hookRun = spawnSync(CODEX_PRE_COMMIT, [], {
-    cwd: tmpRepo,
-    encoding: 'utf8',
-    env: { ...process.env, NODE_ENV: 'test', HARNESS_NOTIFY: 'off' },
-  });
+  const hookRun = process.platform === 'win32'
+    ? spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/c', CODEX_PRE_COMMIT_CMD], {
+        cwd: tmpRepo,
+        encoding: 'utf8',
+        env: { ...process.env, NODE_ENV: 'test', HARNESS_NOTIFY: 'off' },
+      })
+    : spawnSync(CODEX_PRE_COMMIT, [], {
+        cwd: tmpRepo,
+        encoding: 'utf8',
+        env: { ...process.env, NODE_ENV: 'test', HARNESS_NOTIFY: 'off' },
+      });
   assert.notEqual(hookRun.status, 0);
-  assert.match(hookRun.stderr, /\.env/i);
+  assert.match(hookRun.stderr || '', /\.env/i);
 });
 
 test('harness install default & --dry-run make ZERO writes to --home sandbox', (t) => {
@@ -746,7 +757,7 @@ test('Full sandbox lifecycle in --home <tmp>: install --apply, idempotency, doct
   const applyRes = runCli(['install', '--apply', '--home', tmpHome]);
   assert.equal(applyRes.status, 0, applyRes.stderr);
 
-  const coreRules = fs.readFileSync(path.join(REPO_ROOT, 'core', 'rules', 'global.core.md'), 'utf8');
+  const coreRules = fs.readFileSync(path.join(REPO_ROOT, 'core', 'rules', 'global.core.md'), 'utf8').replace(/\r\n/g, '\n');
   assert.equal(fs.readFileSync(claudeMdPath, 'utf8'), coreRules);
 
   const mergedClaude = JSON.parse(fs.readFileSync(claudeSettingsPath, 'utf8'));

@@ -156,7 +156,7 @@ function runPostToolGuards(event, options = {}) {
     if (!target.filePath) continue;
     const resolvedPath = resolveTargetPath(target.filePath, cwd);
     addUniquePath(state.editedFiles, resolvedPath);
-    const displayPath = path.relative(cwd, resolvedPath) || resolvedPath;
+    const displayPath = (path.relative(cwd, resolvedPath) || resolvedPath).replace(/\\/g, '/');
 
     if (h14Enabled && target.action !== 'delete') {
       const syntaxWarning = runSyntaxCheck(resolvedPath, target.content, displayPath);
@@ -266,7 +266,7 @@ function runTypecheckBatch(tsFiles, cwd, blockingIssues) {
 
     const res = tryExecQuiet(tsc.path, ['--noEmit', '--pretty', 'false'], tsconfigDir, 45000);
     if (!res.ok && res.output) {
-      const relDir = path.relative(cwd, tsconfigDir) || '.';
+      const relDir = (path.relative(cwd, tsconfigDir) || '.').replace(/\\/g, '/');
       const errLines = res.output
         .split('\n')
         .map((l) => l.trim())
@@ -343,7 +343,7 @@ function runStopGuards(event = {}, options = {}) {
       const ext = path.extname(file).toLowerCase();
       if (!SUPPORTED_EXTENSIONS.has(ext)) continue;
 
-      const displayPath = path.relative(cwd, file) || file;
+      const displayPath = (path.relative(cwd, file) || file).replace(/\\/g, '/');
       let content = '';
       try {
         content = fs.readFileSync(file, 'utf8');
