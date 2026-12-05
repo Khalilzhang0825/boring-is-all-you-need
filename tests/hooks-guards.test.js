@@ -550,18 +550,17 @@ test('H13/H14/H15 PostToolUse & Stop: read tracking, syntax check, formatter, ts
   const binDir = path.join(tsProj, 'node_modules', '.bin');
   fs.mkdirSync(binDir, { recursive: true });
 
-  const prettierMock = path.join(binDir, 'prettier');
-  fs.writeFileSync(
-    prettierMock,
-    '#!/usr/bin/env node\nconst fs=require("fs");const f=process.argv[process.argv.length-1];fs.appendFileSync(f,"// formatted\\n");\n',
-    { mode: 0o755 }
-  );
-  const tscMock = path.join(binDir, 'tsc');
-  fs.writeFileSync(
-    tscMock,
-    '#!/usr/bin/env node\nconsole.log("src/index.ts(1,7): error TS2322: Type string is not assignable to number.");process.exit(2);\n',
-    { mode: 0o755 }
-  );
+  const prettierJs = 'const fs=require("fs");const f=process.argv[process.argv.length-1];fs.appendFileSync(f,"// formatted\\n");\n';
+  const tscJs = 'console.log("src/index.ts(1,7): error TS2322: Type string is not assignable to number.");process.exit(2);\n';
+  if (process.platform === 'win32') {
+    fs.writeFileSync(path.join(binDir, 'prettier-mock.js'), prettierJs, 'utf8');
+    fs.writeFileSync(path.join(binDir, 'prettier.cmd'), '@echo off\r\nnode "%~dp0prettier-mock.js" %*\r\nexit /b %ERRORLEVEL%\r\n', 'utf8');
+    fs.writeFileSync(path.join(binDir, 'tsc-mock.js'), tscJs, 'utf8');
+    fs.writeFileSync(path.join(binDir, 'tsc.cmd'), '@echo off\r\nnode "%~dp0tsc-mock.js" %*\r\nexit /b %ERRORLEVEL%\r\n', 'utf8');
+  } else {
+    fs.writeFileSync(path.join(binDir, 'prettier'), `#!/usr/bin/env node\n${prettierJs}`, { mode: 0o755 });
+    fs.writeFileSync(path.join(binDir, 'tsc'), `#!/usr/bin/env node\n${tscJs}`, { mode: 0o755 });
+  }
 
   const tsFile = writeTmpFile(tsProj, 'src/index.ts', 'const n: number = "bad";\n');
   const tsStop = runStopGuards({ cwd: tsProj, stopIteration: 1 }, { state: { editedFiles: [tsFile] } });
