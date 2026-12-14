@@ -35,7 +35,7 @@ Commands:
   evolve <observe|propose|list|diff|eval|promote|reject|rollback> [options]
   skills dedupe [--home <dir>] [--apply] [--force] [--json]
   git-pre-commit
-  memory <init|save|search|read|handoff|ack|doctor|instincts|promote|prune> [options]
+  memory <init|remember|forget|ignore|save|search|read|handoff|ack|doctor|instincts|promote|prune> [options]
 
 Global Options:
   --home <dir>       Override target home & default HARNESS_DATA_DIR (sandbox safe)
@@ -80,6 +80,9 @@ function parseArgs(argv) {
     '--min-count',
     '--status',
     '--reason',
+    '--category',
+    '--project',
+    '--query',
   ]);
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -125,17 +128,106 @@ function handleMemoryCommand(positionals, opts, env) {
   const cwd = process.cwd();
 
   if (!sub) {
-    throw new Error('Missing memory subcommand: init|save|search|read|handoff|ack|doctor|instincts|promote|prune');
+    throw new Error('Missing memory subcommand: init|remember|forget|ignore|save|search|read|handoff|ack|doctor|instincts|promote|prune');
   }
 
   if (sub === 'init') {
-    const dataDir = memory.resolveDataDir(env);
-    for (const subDir of ['sessions', 'vault', 'instincts', 'runtime']) {
-      fs.mkdirSync(path.join(dataDir, subDir), { recursive: true });
-    }
+    const initialized = memory.initTwoTierStorage({ cwd, env });
+    const dataDir = initialized.dataDir;
     const doctorRes = memory.vaultDoctor({ cwd, env });
-    console.log(opts.json ? JSON.stringify({ dataDir, doctor: doctorRes }, null, 2) : `Initialized harness memory at ${dataDir} (ok=${doctorRes.ok})`);
+    console.log(opts.json ? JSON.stringify({ dataDir, initialized, doctor: doctorRes }, null, 2) : `Initialized harness memory at ${dataDir} (ok=${doctorRes.ok})`);
     if (!doctorRes.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (sub === 'remember') {
+    const textPos = positionals.slice(1).join(' ').trim();
+    const title = String(opts.title || '').trim();
+    const body = String(opts.body || textPos).trim();
+    if (!body) {
+      throw new Error('memory remember requires <text> or --body <text>');
+    }
+    const rawScope = typeof opts.scope === 'string' ? opts.scope : 'project';
+    const scope = rawScope === 'global' ? 'user' : rawScope;
+    const tags = typeof opts.tags === 'string'
+      ? opts.tags.split(',').map((t) => t.trim()).filter(Boolean)
+      : [];
+    const saved = memory.rememberMemory(
+      {
+        title,
+        body,
+        scope,
+        category: typeof opts.category === 'string' ? opts.category : undefined,
+        kind: typeof opts.kind === 'string' ? opts.kind : undefined,
+        tags,
+        sourceHost: typeof opts.host === 'string' ? opts.host : 'cli',
+        pinned: opts.pin !== undefined ? Boolean(opts.pin) : true,
+      },
+      { cwd, env }
+    );
+    if (opts.json) {
+      console.log(JSON.stringify(saved, null, 2));
+    } else {
+      console.log(`Remembered [${saved.scope}${saved.pinned ? '/pinned' : ''}] ${saved.id}: ${saved.title}`);
+    }
+    return;
+  }
+
+  if (sub === 'forget' || sub === 'archive') {
+    const target = positionals.slice(1).join(' ').trim();
+    if (!target) {
+      throw new Error(`memory ${sub} requires <id|query>`);
+    }
+    const rawScope = typeof opts.scope === 'string' ? opts.scope : 'all';
+    const scope = rawScope === 'global' ? 'user' : rawScope;
+    const res = memory.forgetMemory(target, {
+      cwd,
+      scope,
+      deleteFile: Boolean(opts.delete),
+      reason: typeof opts.reason === 'string' ? opts.reason : 'Forgotten via CLI',
+      env,
+    });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    if (!res.ok) {
+      throw new Error(res.error || `Failed to forget "${target}"`);
+    }
+    console.log(`Archived ${res.archivedCount} memory entr${res.archivedCount === 1 ? 'y' : 'ies'}: ${res.forgottenIds.join(', ')}`);
+    return;
+  }
+
+  if (sub === 'ignore') {
+    if (opts.list) {
+      const listed = memory.listPrivateWorkspaces({ env });
+      if (opts.json) {
+        console.log(JSON.stringify(listed, null, 2));
+      } else if (listed.workspaces.length === 0) {
+        console.log('No Private Workspaces configured.');
+      } else {
+        for (const ws of listed.workspaces) {
+          console.log(`- ${ws.projectName} (${ws.projectHash}): ${ws.projectRoot}${ws.reason ? ` — ${ws.reason}` : ''}`);
+        }
+      }
+      return;
+    }
+    const targetPath = positionals[1] ? path.resolve(cwd, positionals[1]) : cwd;
+    if (opts.remove) {
+      const res = memory.removePrivateWorkspace(targetPath, { env });
+      console.log(opts.json ? JSON.stringify(res, null, 2) : `Removed Private Workspace entries: ${res.removed}`);
+      return;
+    }
+    const res = memory.addPrivateWorkspace(targetPath, {
+      env,
+      reason: typeof opts.reason === 'string' ? opts.reason : 'Marked Private Workspace via CLI',
+    });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(`Marked Private Workspace (local config only): ${res.workspace.projectName} (${res.workspace.projectHash})`);
+    }
     return;
   }
 

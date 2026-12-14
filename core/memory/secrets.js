@@ -124,11 +124,14 @@ function findPotentialSecrets(text) {
   return findings;
 }
 
+const MULTILINE_PRIVATE_KEY_RE =
+  /-----BEGIN (?:(?:RSA|OPENSSH|EC|DSA|ENCRYPTED|PGP)\s+)?PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:(?:RSA|OPENSSH|EC|DSA|ENCRYPTED|PGP)\s+)?PRIVATE KEY(?: BLOCK)?-----|$)/g;
+
 function redactPotentialSecrets(text) {
   if (!text || typeof text !== 'string') {
     return '';
   }
-  let output = text;
+  let output = text.replace(MULTILINE_PRIVATE_KEY_RE, '[REDACTED:private_key]');
   for (const rule of SECRET_RULES) {
     rule.regex.lastIndex = 0;
     output = output.replace(rule.regex, (full, captured) => {
@@ -143,7 +146,20 @@ function redactPotentialSecrets(text) {
   return output;
 }
 
+function redactAndTruncate(text, maxChars = 0, suffix = '...') {
+  const redacted = redactPotentialSecrets(String(text || ''));
+  if (!Number.isFinite(maxChars) || maxChars <= 0 || redacted.length <= maxChars) {
+    return redacted;
+  }
+  const tail = String(suffix || '');
+  if (maxChars <= tail.length) {
+    return redacted.slice(0, maxChars);
+  }
+  return `${redacted.slice(0, maxChars - tail.length)}${tail}`;
+}
+
 module.exports = {
   findPotentialSecrets,
   redactPotentialSecrets,
+  redactAndTruncate,
 };
