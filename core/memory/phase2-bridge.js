@@ -47,11 +47,13 @@ function resolvePhase2Pipeline(options = {}) {
   const snapshotsMod = tryLoadOptionalModule('./snapshots');
   const userMemMod = tryLoadOptionalModule('./user-memory');
   const distillMod = tryLoadOptionalModule('./distill');
+  const recallMod = tryLoadOptionalModule('./recall');
   return {
     classifyMod,
     snapshotsMod,
     userMemMod,
     distillMod,
+    recallMod,
   };
 }
 
@@ -123,11 +125,21 @@ function redactSecretsStrict(text) {
 /**
  * Wrap reference memory text inside an explicit ADR-0003 read-only data boundary.
  */
-function wrapReadOnlyReference(body, meta = {}) {
+function wrapReadOnlyReference(body, meta = {}, options = {}) {
   const trimmed = String(body || '').trim();
   if (!trimmed) return '';
   if (trimmed.includes(READONLY_BOUNDARY_BEGIN)) {
     return trimmed;
+  }
+  const resolved = resolvePhase2Pipeline(options);
+  const wrapFn =
+    (typeof resolved.wrapReadOnlyMemory === 'function' && resolved.wrapReadOnlyMemory) ||
+    (resolved.recallMod && typeof resolved.recallMod.wrapReadOnlyMemory === 'function' && resolved.recallMod.wrapReadOnlyMemory);
+  if (wrapFn) {
+    return wrapFn(trimmed, {
+      label: meta.origin || 'readonly-memory',
+      sourceIds: meta.sourceIds || (meta.origin ? [meta.origin] : []),
+    });
   }
   const originTag = meta.origin ? ` [source: ${meta.origin}]` : '';
   return `${READONLY_BOUNDARY_BEGIN}\n${trimmed}${originTag}\n${READONLY_BOUNDARY_END}`;
@@ -141,6 +153,10 @@ function wrapReadOnlyReference(body, meta = {}) {
  */
 function classifyEntryScope(entry, options = {}) {
   const pipeline = resolvePhase2Pipeline(options);
+  if (typeof pipeline.classifyMemoryScope === 'function') {
+    const res = pipeline.classifyMemoryScope(entry, options);
+    return typeof res === 'string' ? { scope: res, reason: 'phase2-classifyMemoryScope' } : res;
+  }
   if (typeof pipeline.classifyScope === 'function') {
     const res = pipeline.classifyScope(entry, options);
     return typeof res === 'string' ? { scope: res, reason: 'phase2-classifyScope' } : res;
@@ -271,19 +287,30 @@ function pruneOldSnapshots(snapshotsRoot, maxKeep = MAX_ROLLING_SNAPSHOTS) {
 /**
  * Create a rolling pure-filesystem pre-write snapshot of memory directories for the active project + user scope.
  */
-function createPreWriteSnapshot({ cwd = process.cwd(), env = process.env, reason = 'memory-write', pipeline } = {}) {
+function createPreWriteSnapshot({ cwd = process.cwd(), env = process.env, reason = 'memory-write', scope = 'all', pipeline } = {}) {
   const resolved = resolvePhase2Pipeline({ pipeline });
+  const identity = resolveProjectIdentity(cwd);
+  const normalizeSnap = (res) => ({
+    ...res,
+    ok: res && res.ok !== false,
+    snapshotId: res ? res.snapshotId : null,
+    snapshotPath: res ? (res.snapshotPath || res.snapshotDir || null) : null,
+    snapshotDir: res ? (res.snapshotDir || res.snapshotPath || null) : null,
+  });
+
+  if (typeof resolved.createMemorySnapshot === 'function') {
+    return normalizeSnap(resolved.createMemorySnapshot({ scope, projectHash: identity.projectHash, cwd, reason, env }));
+  }
   if (typeof resolved.createSnapshot === 'function') {
-    return resolved.createSnapshot({ cwd, env, reason });
+    return normalizeSnap(resolved.createSnapshot({ scope, projectHash: identity.projectHash, cwd, reason, env }));
   }
   if (resolved.snapshotsMod) {
     const fn = resolved.snapshotsMod.createMemorySnapshot || resolved.snapshotsMod.createSnapshot;
     if (typeof fn === 'function') {
-      return fn({ cwd, env, reason });
+      return normalizeSnap(fn({ scope, projectHash: identity.projectHash, cwd, reason, env }));
     }
   }
 
-  const identity = resolveProjectIdentity(cwd);
   const snapshotsRoot = getSnapshotsRoot(env);
   ensureDir(snapshotsRoot);
 
@@ -369,15 +396,20 @@ function listPreWriteSnapshots({ env = process.env, pipeline } = {}) {
  * Roll back memory files to a specific snapshotId (or latest snapshot if omitted).
  * Does NOT affect unrelated project directories.
  */
-function rollbackPreWriteSnapshot(snapshotId = '', { cwd = process.cwd(), env = process.env, pipeline } = {}) {
+function rollbackPreWriteSnapshot(snapshotId = '', { cwd = process.cwd(), env = process.env, scope = 'all', pipeline } = {}) {
   const resolved = resolvePhase2Pipeline({ pipeline });
+  const identity = resolveProjectIdentity(cwd);
+  const targetId = snapshotId || 'latest';
+  if (typeof resolved.rollbackMemorySnapshot === 'function') {
+    return resolved.rollbackMemorySnapshot(targetId, { scope, projectHash: identity.projectHash, cwd, env });
+  }
   if (typeof resolved.rollbackSnapshot === 'function') {
-    return resolved.rollbackSnapshot(snapshotId, { cwd, env });
+    return resolved.rollbackSnapshot(targetId, { scope, projectHash: identity.projectHash, cwd, env });
   }
   if (resolved.snapshotsMod) {
     const fn = resolved.snapshotsMod.rollbackMemorySnapshot || resolved.snapshotsMod.rollbackSnapshot;
     if (typeof fn === 'function') {
-      return fn(snapshotId, { cwd, env });
+      return fn(targetId, { scope, projectHash: identity.projectHash, cwd, env });
     }
   }
 
@@ -589,19 +621,42 @@ function saveDistillState(projectHash, state, env = process.env) {
   atomicWriteFile(filePath, `${JSON.stringify(state, null, 2)}\n`);
 }
 
+function normalizePhase2DistillPackage(rawPkg, cwd) {
+  if (!rawPkg || typeof rawPkg !== 'object') {
+    return { hasPending: false, pendingCount: 0, pendingSessions: [], queueFingerprint: '', promptText: '' };
+  }
+  const sessions = Array.isArray(rawPkg.pendingSessions)
+    ? rawPkg.pendingSessions
+    : (Array.isArray(rawPkg.sessions) ? rawPkg.sessions : []);
+  const pendingCount = Number.isFinite(rawPkg.pendingCount) ? rawPkg.pendingCount : sessions.length;
+  const hasPending = typeof rawPkg.hasPending === 'boolean' ? rawPkg.hasPending : pendingCount > 0;
+  const sessionIds = sessions.map((s) => (typeof s === 'string' ? s : (s.id || s.sessionId || s.filePath || ''))).filter(Boolean);
+  const queueFingerprint = rawPkg.queueFingerprint || crypto.createHash('sha256').update(sessionIds.join('|')).digest('hex').slice(0, 16);
+  const promptText = rawPkg.promptText || rawPkg.prompt || JSON.stringify(rawPkg, null, 2);
+  return {
+    ...rawPkg,
+    hasPending,
+    pendingCount,
+    pendingSessions: sessions,
+    projectIdentity: rawPkg.projectIdentity || resolveProjectIdentity(cwd),
+    queueFingerprint,
+    promptText,
+  };
+}
+
 /**
  * Package pending un-distilled sessions + existing Memory Summary + Pinned Memories
  * for Phase 3 background worker (or Phase 2 host-assisted Distillation).
  */
-function packageDistillationInput({ cwd = process.cwd(), env = process.env, pipeline } = {}) {
+function packageDistillationInput({ cwd = process.cwd(), env = process.env, maxSessions, pipeline } = {}) {
   const resolved = resolvePhase2Pipeline({ pipeline });
   if (typeof resolved.packageDistillationInput === 'function') {
-    return resolved.packageDistillationInput({ cwd, env });
+    return normalizePhase2DistillPackage(resolved.packageDistillationInput({ cwd, maxSessions, env }), cwd);
   }
   if (resolved.distillMod) {
-    const fn = resolved.distillMod.packageDistillationInput || resolved.distillMod.buildDistillationPackage;
+    const fn = resolved.distillMod.packageDistillationInput || resolved.distillMod.buildDistillPack;
     if (typeof fn === 'function') {
-      return fn({ cwd, env });
+      return normalizePhase2DistillPackage(fn({ cwd, maxSessions, env }), cwd);
     }
   }
 
@@ -859,27 +914,69 @@ function validateAndApplyDistillationOutput(
   rawOutput,
   { cwd = process.cwd(), env = process.env, pipeline, source = 'distill-worker', processedSessionIds = [] } = {}
 ) {
-  const validation = validateDistillationPayload(rawOutput);
-  if (!validation.ok) {
-    return validation;
+  const parsed = parseStructuredJsonOutput(rawOutput);
+  if (!parsed.ok) {
+    return { ok: false, code: 'INVALID_JSON', error: parsed.error };
   }
 
   const resolved = resolvePhase2Pipeline({ pipeline });
-  if (typeof resolved.applyDistillationOutput === 'function') {
-    return resolved.applyDistillationOutput(validation.normalized, {
+  const phase2Apply =
+    (typeof resolved.applyDistillationOutput === 'function' && resolved.applyDistillationOutput) ||
+    (resolved.distillMod && typeof resolved.distillMod.applyDistillationOutput === 'function' && resolved.distillMod.applyDistillationOutput);
+
+  if (phase2Apply) {
+    // Always enforce strict single-line + multi-line secret rejection before delegating
+    const secrets = findSecretsStrict(JSON.stringify(parsed.value, null, 2));
+    if (secrets.length > 0) {
+      return {
+        ok: false,
+        code: 'SECRET_DETECTED',
+        error: `Refused distillation output containing potential secret (${secrets.map((s) => s.kind).join(', ')})`,
+        findings: secrets,
+      };
+    }
+
+    const res = phase2Apply(parsed.value, {
       cwd,
-      env,
       source,
+      dryRun: false,
+      rejectSecrets: true,
+      env,
       processedSessionIds,
     });
+    if (!res || !res.ok) {
+      const hasSecrets = Array.isArray(res && res.secretFindings) && res.secretFindings.length > 0;
+      const errMsg = Array.isArray(res && res.errors) && res.errors.length > 0
+        ? res.errors.join('; ')
+        : (res && res.error ? res.error : 'Phase 2 distillation validation/apply failed');
+      return {
+        ok: false,
+        code: (res && res.code) || (hasSecrets ? 'SECRET_DETECTED' : 'VALIDATION_ERROR'),
+        error: errMsg,
+        secretFindings: (res && res.secretFindings) || [],
+      };
+    }
+
+    const firstSnap = Array.isArray(res.snapshots) && res.snapshots[0] ? res.snapshots[0] : null;
+    const applied = res.applied && typeof res.applied === 'object' ? res.applied : {};
+    return {
+      ...res,
+      ok: true,
+      snapshotId: res.snapshotId || (firstSnap && firstSnap.snapshotId) || null,
+      snapshotPath: res.snapshotPath || (firstSnap && (firstSnap.snapshotDir || firstSnap.snapshotPath)) || null,
+      digestsWritten: Number.isFinite(res.digestsWritten)
+        ? res.digestsWritten
+        : (Array.isArray(applied.digests) ? applied.digests.length : (applied.digestsWritten || 0)),
+      pinnedPreserved: Number.isFinite(res.pinnedPreserved)
+        ? res.pinnedPreserved
+        : (Array.isArray(res.protectedPinnedIds) ? res.protectedPinnedIds.length : 0),
+      summaryUpdated: typeof res.summaryUpdated === 'boolean' ? res.summaryUpdated : Boolean(res.summary),
+    };
   }
-  if (resolved.distillMod && typeof resolved.distillMod.applyDistillationOutput === 'function') {
-    return resolved.distillMod.applyDistillationOutput(validation.normalized, {
-      cwd,
-      env,
-      source,
-      processedSessionIds,
-    });
+
+  const validation = validateDistillationPayload(parsed.value);
+  if (!validation.ok) {
+    return validation;
   }
 
   const { sessionDigests, memorySummary, userMemory, projectMemory } = validation.normalized;

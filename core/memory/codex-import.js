@@ -284,14 +284,28 @@ function importCodexMemory({
 
   const identity = resolveProjectIdentity(cwd);
   const resolvedPipeline = resolvePhase2Pipeline({ pipeline });
+  const listPhase2Entries =
+    (typeof resolvedPipeline.listMemoryEntries === 'function' && resolvedPipeline.listMemoryEntries) ||
+    (resolvedPipeline.userMemMod && typeof resolvedPipeline.userMemMod.listMemoryEntries === 'function' && resolvedPipeline.userMemMod.listMemoryEntries);
+  const rememberPhase2Entry =
+    (typeof resolvedPipeline.rememberMemory === 'function' && resolvedPipeline.rememberMemory) ||
+    (resolvedPipeline.userMemMod && typeof resolvedPipeline.userMemMod.rememberMemory === 'function' && resolvedPipeline.userMemMod.rememberMemory);
 
-  // Load existing entries in both User Memory & current Project Memory vault
+  // Load existing entries in both User Memory & current Project Memory (Phase 2 two-tier + vault fallback)
   const dataDir = require('./paths').resolveDataDir(env);
   const existingUser = readVaultDirWithMeta(path.join(dataDir, 'vault', 'user'), 'user');
   const existingProject = readVaultDirWithMeta(path.join(dataDir, 'vault', 'project', identity.projectHash), 'project');
-  const existingAll = [...existingUser, ...existingProject];
+  const existingPhase2 = listPhase2Entries
+    ? listPhase2Entries({ cwd, scope: 'all', includeLegacyVault: true, includeDigests: true, env })
+    : [];
+  const existingAll = [...existingUser, ...existingProject, ...(Array.isArray(existingPhase2) ? existingPhase2 : [])];
 
-  const existingHashes = new Set(existingAll.map((e) => e.importHash).filter(Boolean));
+  const existingHashes = new Set(
+    existingAll.map((e) => e.importHash || (e.rawData && e.rawData.importHash)).filter(Boolean)
+  );
+  const existingTitleBodyKeys = new Set(
+    existingAll.map((e) => `${e.scope}:${normalizeTitleKey(e.title)}:${String(e.body || '').trim()}`)
+  );
   const pinnedTitleKeys = new Set(existingAll.filter(isPinnedEntry).map((e) => normalizeTitleKey(e.title)));
   const pinnedIds = new Set(existingAll.filter(isPinnedEntry).map((e) => e.id));
 
@@ -338,10 +352,11 @@ function importCodexMemory({
       continue;
     }
 
-    const wrappedBody = wrapReadOnlyReference(cleanBody, { origin: `codex-import:${rawItem.sourceFile}` });
+    const wrappedBody = wrapReadOnlyReference(cleanBody, { origin: `codex-import:${rawItem.sourceFile}` }, { pipeline: resolvedPipeline });
     const importHash = computeImportFingerprint(scope, cleanTitle, wrappedBody);
+    const titleBodyKey = `${scope}:${titleKey}:${wrappedBody.trim()}`;
 
-    if (existingHashes.has(importHash) || seenBatchHashes.has(importHash)) {
+    if (existingHashes.has(importHash) || existingTitleBodyKeys.has(titleBodyKey) || seenBatchHashes.has(importHash)) {
       skipped += 1;
       continue;
     }
@@ -372,19 +387,37 @@ function importCodexMemory({
       cwd,
       env,
       reason: 'codex-import',
+      scope: 'all',
       pipeline: resolvedPipeline,
     });
     snapshotId = snap.snapshotId;
-    snapshotPath = snap.snapshotPath;
+    snapshotPath = snap.snapshotPath || snap.snapshotDir || null;
 
     for (const item of pendingWrites) {
-      const saved = writeVaultEntryAtomic(item, { cwd, env });
+      const saved = rememberPhase2Entry
+        ? rememberPhase2Entry(
+            {
+              id: item.id,
+              title: item.title,
+              body: item.body,
+              kind: item.kind,
+              scope: item.scope,
+              tags: item.tags,
+              sourceHost: item.sourceHost,
+              origin: item.origin,
+              pinned: false,
+              readOnlyRef: true,
+              importHash: item.importHash,
+            },
+            { cwd, env }
+          )
+        : writeVaultEntryAtomic(item, { cwd, env });
       importedItems.push({
-        id: saved.id,
-        title: saved.title,
-        scope: saved.scope,
-        kind: saved.kind,
-        filePath: saved.filePath,
+        id: saved.id || item.id,
+        title: saved.title || item.title,
+        scope: saved.scope || item.scope,
+        kind: saved.kind || item.kind,
+        filePath: saved.filePath || null,
         readOnlyRef: true,
         hadSecrets: item.hadSecrets,
       });

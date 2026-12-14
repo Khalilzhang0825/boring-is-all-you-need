@@ -865,8 +865,10 @@ function handleStop(event, options = {}) {
         env,
         ...(options.spawnWorker ? { spawnImpl: options.spawnWorker } : {}),
       });
-    } catch (_workerErr) {
-      // Strictly fail-silent: background worker launch never blocks or breaks Stop hook.
+    } catch (workerErr) {
+      if (env && env.HARNESS_DEBUG === '1') {
+        process.stderr.write(`[harness:distill-worker] spawn skipped: ${workerErr && workerErr.message ? workerErr.message : String(workerErr)}\n`);
+      }
     }
   }
 

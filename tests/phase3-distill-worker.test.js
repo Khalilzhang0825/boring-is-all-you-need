@@ -648,3 +648,119 @@ test('Stop hook E2E: detached background runner completes asynchronously without
     fs.rmSync(tmpProject, { recursive: true, force: true });
   }
 });
+
+test('Phase 2 contract alignment: worker & codex-import delegate cleanly to exact Phase 2 API signatures', async () => {
+  const { runDistillWorker } = require(path.join(REPO_ROOT, 'core', 'memory', 'distill-worker'));
+  const { importCodexMemory } = require(path.join(REPO_ROOT, 'core', 'memory', 'codex-import'));
+
+  const tmpHome = makeTempDir('harness-p2-contract-home-');
+  const tmpProject = makeTempDir('harness-p2-contract-proj-');
+  const tmpDataDir = path.join(tmpHome, '.local', 'share', 'boring-harness');
+  const env = {
+    ...process.env,
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    HARNESS_DATA_DIR: tmpDataDir,
+    HARNESS_DISTILL_WORKER: '1',
+    HARNESS_DISTILL_DRIVER: 'http',
+    HARNESS_DISTILL_HTTP_BASE_URL: 'http://127.0.0.1:1/v1',
+    HARNESS_DISTILL_COOLDOWN_MS: '0',
+  };
+
+  const calls = [];
+  const fakePhase2Pipeline = {
+    classifyMemoryScope: (entry) => {
+      calls.push({ fn: 'classifyMemoryScope', title: entry.title });
+      return { scope: 'user', step: 2, ambiguous: false, reason: 'phase2-contract' };
+    },
+    createMemorySnapshot: ({ scope, reason }) => {
+      calls.push({ fn: 'createMemorySnapshot', scope, reason });
+      return { ok: true, snapshotId: 'p2-snap-1', scope, snapshotDir: '/tmp/p2-snap-1', fileCount: 1, prunedCount: 0, createdAt: new Date().toISOString() };
+    },
+    listMemoryEntries: () => {
+      calls.push({ fn: 'listMemoryEntries' });
+      return [{ id: 'p2-pinned-1', title: 'User preferences: Keep pinned', scope: 'user', pinned: true, body: 'pinned' }];
+    },
+    rememberMemory: (input) => {
+      calls.push({ fn: 'rememberMemory', title: input.title, scope: input.scope, pinned: input.pinned });
+      return { ...input, filePath: path.join(tmpDataDir, 'user', `${input.id}.md`) };
+    },
+    wrapReadOnlyMemory: (bodyText, { label }) => {
+      calls.push({ fn: 'wrapReadOnlyMemory', label });
+      return `[READONLY:${label}]\n${bodyText}`;
+    },
+    packageDistillationInput: () => {
+      calls.push({ fn: 'packageDistillationInput' });
+      return {
+        pendingSessions: [{ id: 'p2-sess-1', summary: 'test' }],
+        promptText: 'Distill p2-sess-1',
+      };
+    },
+    applyDistillationOutput: (payload, opts) => {
+      calls.push({ fn: 'applyDistillationOutput', source: opts.source, rejectSecrets: opts.rejectSecrets });
+      return {
+        ok: true,
+        source: opts.source,
+        warnings: [],
+        secretFindings: [],
+        protectedPinnedIds: ['p2-pinned-1'],
+        snapshots: [{ snapshotId: 'p2-snap-2', snapshotDir: '/tmp/p2-snap-2' }],
+        applied: { digests: [{ id: 'd1' }] },
+        summary: { updated: true },
+        pendingSessions: 0,
+      };
+    },
+  };
+
+  try {
+    // 1. Verify Codex import delegates to Phase 2 classifyMemoryScope, createMemorySnapshot, listMemoryEntries, rememberMemory, wrapReadOnlyMemory
+    const codexDir = path.join(tmpHome, '.codex', 'memories_v2');
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(codexDir, 'memory_summary.md'),
+      '## User preferences\n- Keep pinned\n- Prefer TypeScript strict mode\n',
+      'utf8'
+    );
+    const importRes = importCodexMemory({ cwd: tmpProject, env, pipeline: fakePhase2Pipeline });
+    assert.equal(importRes.ok, true);
+    assert.equal(importRes.added, 1);
+    assert.equal(importRes.pinnedPreserved, 1);
+    assert.equal(importRes.snapshotId, 'p2-snap-1');
+    assert.equal(importRes.snapshotPath, '/tmp/p2-snap-1');
+
+    // 2. Verify Distill Worker delegates to Phase 2 packageDistillationInput & applyDistillationOutput
+    const okFetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ sessionDigest: { title: 'P2 Digest', summary: 'Aligned.' } }) } }],
+      }),
+    });
+    const workerRes = await runDistillWorker({
+      cwd: tmpProject,
+      env,
+      pipeline: fakePhase2Pipeline,
+      fetchImpl: okFetch,
+    });
+    assert.equal(workerRes.ok, true);
+    assert.equal(workerRes.applied.snapshotId, 'p2-snap-2');
+    assert.equal(workerRes.applied.digestsWritten, 1);
+    assert.equal(workerRes.applied.pinnedPreserved, 1);
+
+    const calledFns = new Set(calls.map((c) => c.fn));
+    for (const expected of [
+      'listMemoryEntries',
+      'classifyMemoryScope',
+      'wrapReadOnlyMemory',
+      'createMemorySnapshot',
+      'rememberMemory',
+      'packageDistillationInput',
+      'applyDistillationOutput',
+    ]) {
+      assert.ok(calledFns.has(expected), `expected Phase 2 contract method ${expected} to be called`);
+    }
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpProject, { recursive: true, force: true });
+  }
+});

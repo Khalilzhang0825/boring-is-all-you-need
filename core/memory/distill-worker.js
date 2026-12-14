@@ -225,6 +225,9 @@ function isPidAlive(pid) {
     return true;
   } catch (err) {
     if (err && err.code === 'EPERM') return true;
+    if (err && err.code !== 'ESRCH' && process.env.HARNESS_DEBUG === '1') {
+      process.stderr.write(`[harness:distill-worker] pid check error for ${pid}: ${err.message}\n`);
+    }
     return false;
   }
 }
@@ -310,8 +313,8 @@ function releaseWorkerLock(lockPath, token) {
     }
     fs.unlinkSync(lockPath);
   } catch (err) {
-    if (err && err.code !== 'ENOENT') {
-      // Silent cleanup: lock release failure must never crash worker
+    if (err && err.code !== 'ENOENT' && process.env.HARNESS_DEBUG === '1') {
+      process.stderr.write(`[harness:distill-worker] failed to release worker lock ${lockPath}: ${err.message}\n`);
     }
   }
 }
@@ -456,10 +459,14 @@ async function runCommandDriver(inputPackage, config, options = {}) {
           windowsHide: true,
         });
       } catch (err) {
+        const msg = sanitizeErrorSummary(`Failed to spawn command driver: ${err && err.message ? err.message : String(err)}`);
+        if (baseEnv && baseEnv.HARNESS_DEBUG === '1') {
+          process.stderr.write(`[harness:distill-worker] ${msg}\n`);
+        }
         finish({
           ok: false,
           code: 'COMMAND_SPAWN_ERROR',
-          error: sanitizeErrorSummary(`Failed to spawn command driver: ${err && err.message ? err.message : String(err)}`),
+          error: msg,
         });
         return;
       }
@@ -469,14 +476,18 @@ async function runCommandDriver(inputPackage, config, options = {}) {
         timedOut = true;
         try {
           child.kill('SIGTERM');
-        } catch (_killErr) {
-          // ignore
+        } catch (killErr) {
+          if (baseEnv && baseEnv.HARNESS_DEBUG === '1') {
+            process.stderr.write(`[harness:distill-worker] SIGTERM failed: ${killErr && killErr.message ? killErr.message : String(killErr)}\n`);
+          }
         }
         killTimer = setTimeout(() => {
           try {
             child.kill('SIGKILL');
-          } catch (_killErr2) {
-            // ignore
+          } catch (killErr2) {
+            if (baseEnv && baseEnv.HARNESS_DEBUG === '1') {
+              process.stderr.write(`[harness:distill-worker] SIGKILL failed: ${killErr2 && killErr2.message ? killErr2.message : String(killErr2)}\n`);
+            }
           }
           finish({
             ok: false,
@@ -623,7 +634,10 @@ async function runHttpDriver(inputPackage, config, options = {}) {
       let errBody = '';
       try {
         errBody = (await response.text()).slice(0, 200);
-      } catch (_readErr) {
+      } catch (readErr) {
+        if (process.env.HARNESS_DEBUG === '1') {
+          process.stderr.write(`[harness:distill-worker] failed to read HTTP error body: ${readErr && readErr.message ? readErr.message : String(readErr)}\n`);
+        }
         errBody = '';
       }
       return {
@@ -854,8 +868,10 @@ async function runDistillWorker({
         },
         env
       );
-    } catch (_statusErr) {
-      // Strictly silent fallback
+    } catch (statusErr) {
+      if (env && env.HARNESS_DEBUG === '1') {
+        process.stderr.write(`[harness:distill-worker] failed to persist worker status: ${statusErr && statusErr.message ? statusErr.message : String(statusErr)}\n`);
+      }
     }
     return {
       ok: false,
