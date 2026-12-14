@@ -541,3 +541,295 @@ test('Ticket #17: 4 unrelated Bash errors do not merge, same-incident retries fo
   assert.equal(repProp.created.length, 1);
   assert.equal(repProp.created[0].scope, 'project');
 });
+
+test('Ticket #18: project-scoped proposal keys/overrides isolation, discriminated payload + kind-change version bump, legacy gate convergence, and lossless same-ID rollback', (t) => {
+  const sb = makeSandbox(t, 'harness-evolve-t18-');
+
+  // 1. Project A and Project B record the SAME pattern with different fixes -> distinct proposals, zero cross-project leakage
+  for (let i = 1; i <= 2; i += 1) {
+    evolve.observePattern({
+      cwd: sb.projA,
+      sessionId: `a-s${i}`,
+      type: 'user-correction',
+      summary: 'Project A custom staging guard',
+      detail: {
+        proposalKind: 'guard-tuning',
+        pattern: 'shared-deploy-pattern',
+        guardPattern: 'kubectl\\s+delete\\s+.*staging',
+        fixHint: 'Project A blocks staging delete',
+      },
+      env: sb.env,
+    });
+    evolve.observePattern({
+      cwd: sb.projB,
+      sessionId: `b-s${i}`,
+      type: 'user-correction',
+      summary: 'Project B custom helm guard',
+      detail: {
+        proposalKind: 'guard-tuning',
+        pattern: 'shared-deploy-pattern',
+        guardPattern: 'helm\\s+uninstall\\s+.*prod',
+        fixHint: 'Project B blocks helm uninstall prod',
+      },
+      env: sb.env,
+    });
+  }
+
+  const propA = evolve.generateProposals({ cwd: sb.projA, minCount: 2, env: sb.env }).created[0];
+  const propB = evolve.generateProposals({ cwd: sb.projB, minCount: 2, env: sb.env }).created[0];
+  assert.ok(propA && propB, 'Both Project A and Project B must generate their own proposals');
+  assert.notEqual(propA.id, propB.id, 'Same pattern in two projects must have distinct primary keys');
+  assert.notEqual(propA.targetProjectHash, propB.targetProjectHash);
+  assert.equal(propA.scope, 'project');
+  assert.equal(propB.scope, 'project');
+
+  // Promote Project A's guard -> enforces in Project A, ZERO effect in Project B
+  const promoA = evolve.promoteProposal(propA.id, { cwd: sb.projA, repoRoot: REPO_ROOT, env: sb.env });
+  assert.equal(promoA.promoted, true);
+  const blockInA = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 'iso-a', cwd: sb.projA, toolName: 'Bash', toolInput: { command: 'kubectl delete ns staging' } },
+    { env: sb.env }
+  );
+  assert.equal(blockInA.decision, 'block');
+  const allowInB = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 'iso-b', cwd: sb.projB, toolName: 'Bash', toolInput: { command: 'kubectl delete ns staging' } },
+    { env: sb.env }
+  );
+  assert.equal(allowInB.decision, 'allow', 'Project A guard override must have zero impact on Project B');
+
+  // Project-scoped skill-route isolation: promoted in Project A must NOT affect Project B
+  const vaultIdx = path.join(sb.root, 'INDEX-t18.md');
+  fs.writeFileSync(
+    vaultIdx,
+    '| Name | Keywords | Scene Tags | Source | Path |\n| --- | --- | --- | --- | --- |\n| proj-a-skill | alphaops, deploy | ops | fixture | skills/proj-a-skill |\n',
+    'utf8'
+  );
+  const routeEnv = { ...sb.env, HARNESS_SKILL_VAULT_INDEX: vaultIdx };
+  for (let i = 1; i <= 2; i += 1) {
+    evolve.observePattern({
+      cwd: sb.projA,
+      sessionId: `sr-a-${i}`,
+      type: 'user-correction',
+      summary: 'Route alpha release to proj-a-skill',
+      detail: {
+        proposalKind: 'skill-route',
+        pattern: 'alpha-route',
+        routePatterns: ['阿尔法发布'],
+        routeTokens: ['alphaops', 'deploy'],
+      },
+      env: routeEnv,
+    });
+  }
+  const srPropA = evolve.generateProposals({ cwd: sb.projA, minCount: 2, env: routeEnv }).created.find((p) => p.kind === 'skill-route');
+  assert.ok(srPropA);
+  assert.equal(evolve.promoteProposal(srPropA.id, { cwd: sb.projA, repoRoot: REPO_ROOT, env: routeEnv }).promoted, true);
+  assert.equal(routeSkills('阿尔法发布', { cwd: sb.projA, env: routeEnv }).matches.length, 1);
+  assert.equal(routeSkills('阿尔法发布', { cwd: sb.projB, env: routeEnv }).matches.length, 0, 'Project A skill-route must have zero impact on Project B');
+
+  // 2. Kind change on pending proposal increments version, clears lastEval, and mismatched payload fails closed (zero empty promotion)
+  const projKind = path.join(sb.root, 'proj-kind');
+  fs.mkdirSync(projKind, { recursive: true });
+  for (let i = 1; i <= 2; i += 1) {
+    evolve.observePattern({
+      cwd: projKind,
+      sessionId: `kind-s${i}`,
+      type: 'user-correction',
+      summary: 'Careful with drop table',
+      detail: { pattern: 'drop-table-rule', fixHint: 'Always backup before dropping tables.' },
+      env: sb.env,
+    });
+  }
+  const kindProp1 = evolve.generateProposals({ cwd: projKind, minCount: 2, env: sb.env }).created[0];
+  assert.equal(kindProp1.kind, 'instinct');
+  assert.equal(kindProp1.version, 1);
+  // Seed a lastEval record then change kind via new observation
+  const evalBefore = evolve.evaluateProposalGate(kindProp1, { cwd: projKind, repoRoot: REPO_ROOT, env: sb.env });
+  assert.equal(evalBefore.ok, true);
+  evolve.saveProposal({ ...kindProp1, lastEval: { ok: true, at: new Date().toISOString() } }, sb.env);
+
+  evolve.observePattern({
+    cwd: projKind,
+    sessionId: 'kind-s3',
+    type: 'user-correction',
+    summary: 'Upgrade drop-table-rule to deterministic guard',
+    detail: {
+      proposalKind: 'guard-tuning',
+      pattern: 'drop-table-rule',
+      guardPattern: 'DROP\\s+TABLE\\s+.*prod',
+      fixHint: 'Block DROP TABLE on prod',
+    },
+    env: sb.env,
+  });
+  const kindUpdated = evolve.generateProposals({ cwd: projKind, minCount: 2, env: sb.env }).updated[0];
+  assert.ok(kindUpdated, 'Kind change on pending cluster should update existing pending proposal');
+  assert.equal(kindUpdated.kind, 'guard-tuning');
+  assert.equal(kindUpdated.version, 2, 'Kind change must increment proposal version');
+  assert.equal(kindUpdated.lastEval, null, 'Kind change must clear stale lastEval');
+  assert.ok(kindUpdated.payload.rule && !kindUpdated.payload.instinct);
+
+  // Corrupted/mismatched payload MUST NOT produce empty promotion
+  evolve.saveProposal({ ...kindUpdated, kind: 'guard-tuning', payload: { instinct: { id: 'wrong', title: 'wrong', action: 'wrong' } } }, sb.env);
+  const badPromo = evolve.promoteProposal(kindUpdated.id, { cwd: projKind, repoRoot: REPO_ROOT, env: sb.env });
+  assert.equal(badPromo.promoted, false, 'Mismatched kind/payload must never empty-promote');
+  assert.equal(badPromo.blocked, true);
+  assert.equal(evolve.getProposal(kindUpdated.id, { env: sb.env }).status, 'pending');
+
+  // 3. Legacy `harness memory promote` routes through Eval-Gate (non-zero on block) & HARNESS_EVOLVE_AUTO_INSTINCT=1 downgrades to pending proposal + deprecation warning
+  memory.upsertInstinct(
+    { id: 'single-proj-only', title: 'Single proj rule', scope: 'project', confidence: 0.75, action: 'Check local lint' },
+    { cwd: sb.projA, env: sb.env }
+  );
+  const cliBlockedPromo = runCli(['memory', 'promote', 'single-proj-only', '--home', sb.homeDir], { cwd: sb.projA, env: sb.env });
+  assert.notEqual(cliBlockedPromo.status, 0, 'Single-project memory promote must fail Eval-Gate with non-zero exit code');
+  assert.equal(memory.listInstincts({ cwd: sb.projA, scope: 'global', env: sb.env }).some((i) => i.id === 'single-proj-only'), false);
+
+  memory.upsertInstinct(
+    { id: 'multi-proj-valid', title: 'Multi proj rule', scope: 'project', confidence: 0.8, action: 'Verify migration rollback script before deploy' },
+    { cwd: sb.projA, env: sb.env }
+  );
+  memory.upsertInstinct(
+    { id: 'multi-proj-valid', title: 'Multi proj rule', scope: 'project', confidence: 0.8, action: 'Verify migration rollback script before deploy' },
+    { cwd: sb.projB, env: sb.env }
+  );
+  const cliAllowedPromo = runCli(['memory', 'promote', 'multi-proj-valid', '--home', sb.homeDir], { cwd: sb.projA, env: sb.env });
+  assert.equal(cliAllowedPromo.status, 0, cliAllowedPromo.stderr);
+  assert.equal(memory.listInstincts({ cwd: sb.projA, scope: 'global', env: sb.env }).some((i) => i.id === 'multi-proj-valid'), true);
+
+  // HARNESS_EVOLVE_AUTO_INSTINCT=1 on Stop must NOT silently activate instincts — only pending proposals + deprecation warning
+  const autoProj = path.join(sb.root, 'proj-auto-deprecated');
+  fs.mkdirSync(autoProj, { recursive: true });
+  for (let i = 1; i <= 2; i += 1) {
+    evolve.observePattern({
+      cwd: autoProj,
+      sessionId: `auto-s${i}`,
+      type: 'user-correction',
+      summary: 'Always check env file before start',
+      detail: { pattern: 'env-check-deprecated', fixHint: 'Verify .env.example before running dev server' },
+      env: sb.env,
+    });
+  }
+  const stopAuto = dispatchEvent(
+    { host: 'claude', eventName: 'Stop', sessionId: 'auto-s2', cwd: autoProj },
+    { env: { ...sb.env, HARNESS_EVOLVE_AUTO_INSTINCT: '1' } }
+  );
+  assert.ok(stopAuto.warnings.some((w) => /deprecated|HARNESS_EVOLVE_AUTO_INSTINCT/i.test(w)), 'Must emit deprecation notice');
+  assert.equal(memory.listInstincts({ cwd: autoProj, scope: 'project', env: sb.env }).length, 0, 'Must NOT silently activate instincts');
+  assert.ok(evolve.listProposals({ status: 'pending', env: sb.env }).some((p) => p.clusterKey.includes('env-check-deprecated')));
+
+  // 4. Lossless same-ID replacement snapshot & rollback (guard-tuning AND skill-route)
+  const projRb = path.join(sb.root, 'proj-same-id-rb');
+  fs.mkdirSync(projRb, { recursive: true });
+  const rbHash = memory.resolveProjectIdentity(projRb).projectHash;
+  const origGuard = {
+    id: 'evolve-same-id-guard',
+    matchType: 'bash',
+    pattern: 'docker\\s+system\\s+prune\\s+-a',
+    decision: 'block',
+    message: 'Original docker prune guard',
+    scope: 'project',
+    targetProjectHash: rbHash,
+    proposalId: 'prop-original-guard',
+  };
+  const origSyn = {
+    id: 'syn-same-id-route',
+    patterns: ['旧部署词'],
+    tokens: ['alphaops'],
+    scope: 'project',
+    targetProjectHash: rbHash,
+    proposalId: 'prop-original-syn',
+  };
+  const curOv = evolve.readOverrides(routeEnv);
+  curOv.guardRules.push(origGuard);
+  curOv.skillSynonyms.push(origSyn);
+  evolve.writeOverrides(curOv, routeEnv);
+
+  // Create and promote replacement guard & skill-route with the EXACT SAME IDs
+  const replaceGuardProp = evolve.saveProposal(
+    {
+      id: 'prop-replace-guard-1',
+      clusterKey: 'user-correction:same-id-guard',
+      projectHash: rbHash,
+      targetProjectHash: rbHash,
+      kind: 'guard-tuning',
+      scope: 'project',
+      version: 1,
+      status: 'pending',
+      title: 'guard-tuning: replace same id',
+      canonicalType: 'user-correction',
+      confidence: 0.85,
+      evidenceCount: 2,
+      sessions: ['rb-1', 'rb-2'],
+      projects: [rbHash],
+      expectedGain: 'Replace guard rule',
+      estimatedTokenDelta: 0,
+      payload: {
+        rule: {
+          id: 'evolve-same-id-guard',
+          matchType: 'bash',
+          pattern: 'docker\\s+volume\\s+rm\\s+prod',
+          decision: 'block',
+          message: 'Replaced docker volume guard',
+        },
+      },
+      evidence: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      lastEval: null,
+    },
+    routeEnv
+  );
+  const replaceSynProp = evolve.saveProposal(
+    {
+      id: 'prop-replace-syn-1',
+      clusterKey: 'user-correction:same-id-route',
+      projectHash: rbHash,
+      targetProjectHash: rbHash,
+      kind: 'skill-route',
+      scope: 'project',
+      version: 1,
+      status: 'pending',
+      title: 'skill-route: replace same id',
+      canonicalType: 'user-correction',
+      confidence: 0.85,
+      evidenceCount: 2,
+      sessions: ['rb-1', 'rb-2'],
+      projects: [rbHash],
+      expectedGain: 'Replace synonym rule',
+      estimatedTokenDelta: 0,
+      payload: {
+        synonym: {
+          id: 'syn-same-id-route',
+          patterns: ['新部署词'],
+          tokens: ['alphaops', 'deploy'],
+        },
+      },
+      evidence: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      lastEval: null,
+    },
+    routeEnv
+  );
+
+  assert.equal(evolve.promoteProposal(replaceGuardProp.id, { cwd: projRb, repoRoot: REPO_ROOT, env: routeEnv }).promoted, true);
+  assert.equal(evolve.promoteProposal(replaceSynProp.id, { cwd: projRb, repoRoot: REPO_ROOT, env: routeEnv }).promoted, true);
+
+  // Confirm replacement is active
+  let liveOv = evolve.readOverrides(routeEnv);
+  assert.equal(liveOv.guardRules.find((r) => r.id === 'evolve-same-id-guard' && r.targetProjectHash === rbHash).message, 'Replaced docker volume guard');
+  assert.deepEqual(liveOv.skillSynonyms.find((s) => s.id === 'syn-same-id-route' && s.targetProjectHash === rbHash).patterns, ['新部署词']);
+
+  // Roll back both replacements -> MUST restore original pre-replacement entries losslessly!
+  assert.equal(evolve.rollbackProposal(replaceGuardProp.id, { env: routeEnv }).rolledBack, true);
+  assert.equal(evolve.rollbackProposal(replaceSynProp.id, { env: routeEnv }).rolledBack, true);
+
+  liveOv = evolve.readOverrides(routeEnv);
+  const restoredGuard = liveOv.guardRules.find((r) => r.id === 'evolve-same-id-guard' && r.targetProjectHash === rbHash);
+  assert.ok(restoredGuard, 'Rollback of same-ID guard replacement must restore original rule instead of deleting it');
+  assert.equal(restoredGuard.message, 'Original docker prune guard');
+  assert.equal(restoredGuard.pattern, origGuard.pattern);
+
+  const restoredSyn = liveOv.skillSynonyms.find((s) => s.id === 'syn-same-id-route' && s.targetProjectHash === rbHash);
+  assert.ok(restoredSyn, 'Rollback of same-ID skill-route replacement must restore original synonym');
+  assert.deepEqual(restoredSyn.patterns, ['旧部署词']);
+});

@@ -8,12 +8,14 @@ const { findPotentialSecrets, hasRedactedSecretMarker } = require('../memory/sec
 const { listInstincts } = require('../memory/instincts');
 const { dispatchEvent } = require('../hooks/dispatcher');
 const { scanSilentFailures } = require('../hooks/guards/silent-failure-detector');
+const { resolveProjectIdentity } = require('../memory/paths');
 const {
   estimateTokens,
   readOverrides,
   writeOverrides,
   readTelemetry,
   writeTelemetry,
+  validateProposalPayload,
 } = require('./proposals');
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -102,6 +104,7 @@ function runRegressionAndFprChecks(proposal, { env = process.env } = {}) {
 
   const checks = [];
   try {
+    const sandboxIdentity = resolveProjectIdentity(sandboxProj);
     const existingOverrides = readOverrides(env);
     const nextOverrides = {
       version: 1,
@@ -109,10 +112,18 @@ function runRegressionAndFprChecks(proposal, { env = process.env } = {}) {
       skillSynonyms: [...existingOverrides.skillSynonyms],
     };
     if (proposal.kind === 'guard-tuning' && proposal.payload && proposal.payload.rule) {
-      nextOverrides.guardRules.push(proposal.payload.rule);
+      nextOverrides.guardRules.push({
+        ...proposal.payload.rule,
+        scope: 'project',
+        targetProjectHash: sandboxIdentity.projectHash,
+      });
     }
     if (proposal.kind === 'skill-route' && proposal.payload && proposal.payload.synonym) {
-      nextOverrides.skillSynonyms.push(proposal.payload.synonym);
+      nextOverrides.skillSynonyms.push({
+        ...proposal.payload.synonym,
+        scope: 'project',
+        targetProjectHash: sandboxIdentity.projectHash,
+      });
     }
     const gateEnv = {
       ...process.env,
@@ -240,6 +251,41 @@ function runRegressionAndFprChecks(proposal, { env = process.env } = {}) {
 function evaluateProposalGate(proposal, { cwd = process.cwd(), repoRoot = REPO_ROOT, env = process.env, persistTelemetry = true } = {}) {
   const checks = [];
   const reasons = [];
+
+  // 0. Strict Discriminated Payload Validation & Global Multi-Project Scope Gate
+  const payloadCheck = validateProposalPayload(proposal);
+  checks.push({
+    name: 'gate:discriminated-payload',
+    ok: payloadCheck.ok,
+    detail: payloadCheck.reason,
+  });
+  if (!payloadCheck.ok) {
+    reasons.push(payloadCheck.reason);
+  }
+
+  const effectiveScope = proposal.scope === 'global'
+    || (proposal.kind === 'instinct' && proposal.payload && proposal.payload.instinct && proposal.payload.instinct.scope === 'global')
+    ? 'global'
+    : 'project';
+  if (effectiveScope === 'global') {
+    const projectSet = new Set([
+      ...(Array.isArray(proposal.projects) ? proposal.projects : []),
+      ...((proposal.payload && proposal.payload.instinct && Array.isArray(proposal.payload.instinct.sourceProjects))
+        ? proposal.payload.instinct.sourceProjects
+        : []),
+    ].filter(Boolean));
+    const multiProjectOk = projectSet.size >= 2;
+    checks.push({
+      name: 'gate:global-scope-evidence',
+      ok: multiProjectOk,
+      detail: multiProjectOk
+        ? `Global promotion backed by ${projectSet.size} distinct projects`
+        : `Global promotion requires evidence across >= 2 projects (found ${projectSet.size})`,
+    });
+    if (!multiProjectOk) {
+      reasons.push(`Global promotion requires evidence across >= 2 projects (found ${projectSet.size})`);
+    }
+  }
 
   // 1. Secret Gate (scan title, payload, AND evidence for raw secrets or redacted credential residue)
   const serialized = JSON.stringify({

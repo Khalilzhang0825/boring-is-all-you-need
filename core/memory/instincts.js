@@ -183,7 +183,7 @@ function upsertInstinct(instinct, { cwd = process.cwd(), projectHash = '', env =
   return { ...merged, filePath };
 }
 
-function promoteInstinct(id, { cwd = process.cwd(), env = process.env } = {}) {
+function promoteInstinct(id, { cwd = process.cwd(), repoRoot, env = process.env } = {}) {
   const safeId = sanitizeId(id, '');
   if (!safeId) {
     throw new Error('promoteInstinct requires a valid instinct id');
@@ -206,16 +206,87 @@ function promoteInstinct(id, { cwd = process.cwd(), env = process.env } = {}) {
     ...source.sourceProjects,
     ...findProjectsWithInstinctId(safeId, env),
   ]));
-  const autoEligible = seenProjects.length >= 2 || source.confidence >= 0.8;
-  const promoted = upsertInstinct(
+  const autoEligible = seenProjects.length >= 2;
+
+  // Converge legacy direct promotion into the single Governed RSI proposal + Eval-Gate pipeline
+  const evolve = require('../evolve');
+  const now = new Date().toISOString();
+  const clusterKey = `instinct-promote:${safeId}`;
+  const dedupeKey = evolve.buildProposalDedupeKey({
+    scope: 'global',
+    targetProjectHash: 'global',
+    kind: 'instinct',
+    clusterKey,
+  });
+  const hash = crypto.createHash('sha256').update(dedupeKey).digest('hex').slice(0, 8);
+  const proposalId = sanitizeId(`prop-instinct-${slugify(safeId, 20)}-${hash}`);
+  const existing = evolve.getProposal(proposalId, { env });
+  const candidate = evolve.saveProposal(
     {
-      ...source,
+      id: proposalId,
+      dedupeKey,
+      clusterKey,
+      projectHash: identity.projectHash,
+      targetProjectHash: 'global',
+      kind: 'instinct',
       scope: 'global',
-      sourceProjects: seenProjects,
+      version: existing ? (Number(existing.version) || 1) : 1,
+      status: existing && existing.status === 'promoted' ? 'promoted' : 'pending',
+      title: `instinct: ${source.title}`,
+      canonicalType: 'instinct-promotion',
+      ruleId: '',
+      confidence: Math.max(0.75, Number(source.confidence) || 0.75),
+      evidenceCount: Math.max(source.seenCount || 1, seenProjects.length),
+      sessions: ['memory-promote'],
+      projects: seenProjects,
+      expectedGain: `Promote verified instinct "${source.title}" across ${seenProjects.length} project(s) via Eval-Gate.`,
+      payload: {
+        instinct: {
+          id: source.id,
+          title: source.title,
+          scope: 'global',
+          confidence: Math.max(0.75, Number(source.confidence) || 0.75),
+          tags: source.tags,
+          stack: source.stack,
+          seenCount: source.seenCount,
+          sourceProjects: seenProjects,
+          action: source.action,
+        },
+      },
+      evidence: source.evidence
+        ? [{ timestamp: source.updatedAt || now, sessionId: 'memory-promote', projectHash: identity.projectHash, type: 'instinct', summary: source.evidence.slice(0, 300) }]
+        : [],
+      createdAt: existing ? existing.createdAt : now,
+      updatedAt: now,
+      lastEval: null,
     },
-    { cwd, env }
+    env
   );
-  return { promoted: true, autoEligible, instinct: promoted };
+
+  const promoRes = evolve.promoteProposal(candidate.id, { cwd, repoRoot, env });
+  if (!promoRes.promoted) {
+    return {
+      promoted: false,
+      blocked: true,
+      autoEligible,
+      proposalId: candidate.id,
+      reasons: (promoRes.gate && promoRes.gate.reasons) || [promoRes.error || 'Blocked by Eval-Gate'],
+      gate: promoRes.gate,
+    };
+  }
+
+  const promotedInstinct = readInstinctFile(
+    path.join(getGlobalInstinctsDir(env), `${safeId}.md`),
+    'global'
+  );
+  return {
+    promoted: true,
+    blocked: false,
+    autoEligible,
+    proposalId: candidate.id,
+    gate: promoRes.gate,
+    instinct: promotedInstinct,
+  };
 }
 
 function recordObservation({ cwd = process.cwd(), sessionId, type, summary, detail = {}, env = process.env }) {

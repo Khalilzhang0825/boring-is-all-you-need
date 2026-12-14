@@ -2,7 +2,8 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { resolveHomeDir, resolveDataDir, tryParseJson } = require('../../memory/paths');
+const { resolveHomeDir } = require('../../memory/paths');
+const { loadEffectiveOverrides } = require('../../evolve/proposals');
 
 const STOPWORDS = new Set([
   'the', 'and', 'for', 'with', 'this', 'that', 'from', 'into', 'only',
@@ -314,19 +315,12 @@ function loadAvailableSkills(options = {}) {
   return Array.from(map.values());
 }
 
-function loadEvolveSkillSynonyms(env = process.env) {
+function loadEvolveSkillSynonyms(env = process.env, cwd = process.cwd()) {
   if (env && env.HARNESS_EVOLVE_OVERRIDES === 'off') {
     return [];
   }
-  const overridesPath = path.join(resolveDataDir(env), 'evolve', 'overrides.json');
-  if (!fs.existsSync(overridesPath)) {
-    return [];
-  }
-  const parsed = tryParseJson(fs.readFileSync(overridesPath, 'utf8'));
-  if (!parsed.ok || !parsed.value || !Array.isArray(parsed.value.skillSynonyms)) {
-    return [];
-  }
-  return parsed.value.skillSynonyms.filter(
+  const effective = loadEffectiveOverrides({ cwd, env });
+  return effective.skillSynonyms.filter(
     (item) => item && Array.isArray(item.patterns) && Array.isArray(item.tokens)
   );
 }
@@ -334,7 +328,7 @@ function loadEvolveSkillSynonyms(env = process.env) {
 /**
  * Extract direct ASCII/CJK signals plus bilingual & promoted Governed RSI synonyms from a prompt.
  */
-function extractQuerySignals(prompt, env = process.env) {
+function extractQuerySignals(prompt, env = process.env, cwd = process.cwd()) {
   const text = String(prompt || '').slice(0, 2000).toLowerCase();
   const directAscii = new Set();
   const expandedAscii = new Set();
@@ -375,7 +369,7 @@ function extractQuerySignals(prompt, env = process.env) {
 
   // Strip spaces so "去除 AI 味" and "去除AI味" match uniformly.
   const compactText = text.replace(/\s+/g, '');
-  const synonymRules = [...ZH_TO_EN_SYNONYMS, ...loadEvolveSkillSynonyms(env)];
+  const synonymRules = [...ZH_TO_EN_SYNONYMS, ...loadEvolveSkillSynonyms(env, cwd)];
   for (const rule of synonymRules) {
     if (rule.patterns.some((pat) => {
       const normalizedPat = String(pat || '').toLowerCase().replace(/\s+/g, '');
@@ -515,7 +509,7 @@ function routeSkills(prompt, options = {}) {
     return { matches: [], formatted: '' };
   }
 
-  const signals = extractQuerySignals(trimmed, options.env || process.env);
+  const signals = extractQuerySignals(trimmed, options.env || process.env, options.cwd || process.cwd());
   const scored = [];
   for (const skill of skills) {
     const score = scoreSkill(skill, signals);

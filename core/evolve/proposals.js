@@ -46,6 +46,97 @@ function estimateTokens(text) {
   return Math.ceil(bytes / 3.5);
 }
 
+function buildProposalDedupeKey({ scope = 'project', targetProjectHash = '', kind = 'instinct', clusterKey = '' }) {
+  const normScope = scope === 'global' ? 'global' : 'project';
+  const normProject = normScope === 'global' ? 'global' : String(targetProjectHash || 'unknown');
+  return `${normScope}:${normProject}:${String(kind || 'instinct')}:${String(clusterKey || '')}`;
+}
+
+function validateProposalPayload(proposal) {
+  if (!proposal || typeof proposal !== 'object') {
+    return { ok: false, reason: 'Proposal must be an object' };
+  }
+  const kind = String(proposal.kind || '');
+  const payload = proposal.payload;
+  if (!payload || typeof payload !== 'object') {
+    return { ok: false, reason: `Proposal (${kind || 'unknown'}) is missing payload object` };
+  }
+
+  const hasInstinct = Boolean(payload.instinct && typeof payload.instinct === 'object');
+  const hasRule = Boolean(payload.rule && typeof payload.rule === 'object');
+  const hasSynonym = Boolean(payload.synonym && typeof payload.synonym === 'object');
+
+  if (kind === 'instinct') {
+    if (!hasInstinct || hasRule || hasSynonym) {
+      return { ok: false, reason: 'Discriminated payload mismatch: kind "instinct" requires only payload.instinct' };
+    }
+    const inst = payload.instinct;
+    if (!String(inst.id || '').trim() || !String(inst.title || '').trim() || !String(inst.action || '').trim()) {
+      return { ok: false, reason: 'payload.instinct requires non-empty id, title, and action' };
+    }
+    return { ok: true, reason: 'Valid instinct payload' };
+  }
+
+  if (kind === 'guard-tuning') {
+    if (!hasRule || hasInstinct || hasSynonym) {
+      return { ok: false, reason: 'Discriminated payload mismatch: kind "guard-tuning" requires only payload.rule' };
+    }
+    const r = payload.rule;
+    if (!String(r.id || '').trim() || !String(r.pattern || '').trim()) {
+      return { ok: false, reason: 'payload.rule requires non-empty id and pattern' };
+    }
+    if (r.matchType && r.matchType !== 'bash' && r.matchType !== 'file') {
+      return { ok: false, reason: `Invalid guard rule matchType "${r.matchType}"` };
+    }
+    if (r.decision && r.decision !== 'block' && r.decision !== 'warn') {
+      return { ok: false, reason: `Invalid guard rule decision "${r.decision}"` };
+    }
+    return { ok: true, reason: 'Valid guard-tuning payload' };
+  }
+
+  if (kind === 'skill-route') {
+    if (!hasSynonym || hasInstinct || hasRule) {
+      return { ok: false, reason: 'Discriminated payload mismatch: kind "skill-route" requires only payload.synonym' };
+    }
+    const s = payload.synonym;
+    if (!Array.isArray(s.patterns) || s.patterns.length === 0 || !Array.isArray(s.tokens) || s.tokens.length === 0) {
+      return { ok: false, reason: 'payload.synonym requires non-empty patterns and tokens arrays' };
+    }
+    return { ok: true, reason: 'Valid skill-route payload' };
+  }
+
+  return { ok: false, reason: `Unsupported proposal kind "${kind}"` };
+}
+
+function isOverrideEffectiveForProject(entry, activeProjectHash) {
+  if (!entry || typeof entry !== 'object') return false;
+  const scope = entry.scope ? String(entry.scope) : '';
+  const targetHash = entry.targetProjectHash ? String(entry.targetProjectHash) : '';
+  if (scope === 'global') return true;
+  if (scope === 'project' || targetHash) {
+    return Boolean(activeProjectHash) && targetHash === activeProjectHash;
+  }
+  // Legacy unscoped override entries (e.g., pre-v5.0) remain active for backwards compatibility
+  return true;
+}
+
+/**
+ * Unified project-scoped override loader shared by PreToolUse guards, H07 SkillRouter, and Eval-Gate.
+ */
+function loadEffectiveOverrides({ cwd = process.cwd(), projectHash = '', env = process.env } = {}) {
+  if (env && env.HARNESS_EVOLVE_OVERRIDES === 'off') {
+    return { version: 1, projectHash: '', guardRules: [], skillSynonyms: [] };
+  }
+  const activeHash = String(projectHash || resolveProjectIdentity(cwd).projectHash);
+  const raw = readOverrides(env);
+  return {
+    version: 1,
+    projectHash: activeHash,
+    guardRules: raw.guardRules.filter((r) => isOverrideEffectiveForProject(r, activeHash)),
+    skillSynonyms: raw.skillSynonyms.filter((s) => isOverrideEffectiveForProject(s, activeHash)),
+  };
+}
+
 function readOverrides(env = process.env) {
   const filePath = getOverridesPath(env);
   if (!fs.existsSync(filePath)) {
@@ -176,6 +267,7 @@ function buildPayloadFromCluster(cluster) {
       : [String(d.targetSkill || cluster.label).trim().toLowerCase()];
     return {
       synonym: {
+        id: sanitizeId(d.synonymId || `syn-${slugify(cluster.label, 24)}`),
         patterns: patterns.filter(Boolean),
         tokens: tokens.filter(Boolean),
       },
@@ -234,34 +326,67 @@ function generateProposals({ cwd = process.cwd(), allProjects = false, minCount 
   const skipped = [];
 
   for (const cluster of clustered.clusters) {
-    const activeMatch = existing.find(
-      (p) => p.clusterKey === cluster.clusterKey && (p.status === 'pending' || p.status === 'promoted')
+    const scope = cluster.recommendedScope === 'global' && cluster.projects.length >= 2 ? 'global' : 'project';
+    const targetProjectHash = scope === 'global'
+      ? 'global'
+      : String((cluster.projects && cluster.projects[0]) || identity.projectHash);
+    const dedupeKey = buildProposalDedupeKey({
+      scope,
+      targetProjectHash,
+      kind: cluster.kind,
+      clusterKey: cluster.clusterKey,
+    });
+
+    const matchesScopeAndCluster = (p) => {
+      const pScope = p.scope === 'global' ? 'global' : 'project';
+      const pTarget = pScope === 'global' ? 'global' : String(p.targetProjectHash || p.projectHash || '');
+      return pScope === scope && pTarget === targetProjectHash && p.clusterKey === cluster.clusterKey;
+    };
+
+    const promotedMatch = existing.find(
+      (p) =>
+        p.status === 'promoted' &&
+        matchesScopeAndCluster(p) &&
+        p.kind === cluster.kind
     );
-    if (activeMatch && activeMatch.status === 'promoted') {
-      skipped.push({ clusterKey: cluster.clusterKey, reason: 'already_promoted', proposalId: activeMatch.id });
+    if (promotedMatch) {
+      skipped.push({ clusterKey: cluster.clusterKey, dedupeKey, reason: 'already_promoted', proposalId: promotedMatch.id });
       continue;
     }
 
     const dismissedMatch = existing.find(
       (p) =>
-        p.clusterKey === cluster.clusterKey &&
         (p.status === 'rejected' || p.status === 'rolled_back') &&
+        matchesScopeAndCluster(p) &&
+        p.kind === cluster.kind &&
         cluster.evidenceCount <= (p.evidenceCount || 0)
     );
     if (dismissedMatch) {
-      skipped.push({ clusterKey: cluster.clusterKey, reason: dismissedMatch.status, proposalId: dismissedMatch.id });
+      skipped.push({ clusterKey: cluster.clusterKey, dedupeKey, reason: dismissedMatch.status, proposalId: dismissedMatch.id });
       continue;
     }
 
-    const payload = buildPayloadFromCluster(cluster);
+    const pendingMatch =
+      existing.find((p) => p.status === 'pending' && matchesScopeAndCluster(p) && p.kind === cluster.kind) ||
+      existing.find((p) => p.status === 'pending' && matchesScopeAndCluster(p));
+
+    const payload = buildPayloadFromCluster({ ...cluster, recommendedScope: scope });
     const estimatedTokenDelta = computeProposalTokenDelta(cluster.kind, payload);
     const expectedGain = describeExpectedGain(cluster);
 
-    if (activeMatch && activeMatch.status === 'pending') {
+    if (pendingMatch) {
+      const kindChanged = pendingMatch.kind !== cluster.kind;
+      const nextVersion = kindChanged ? (Number(pendingMatch.version) || 1) + 1 : (Number(pendingMatch.version) || 1);
       const next = saveProposal(
         {
-          ...activeMatch,
-          scope: cluster.recommendedScope,
+          ...pendingMatch,
+          kind: cluster.kind,
+          scope,
+          targetProjectHash,
+          projectHash: targetProjectHash === 'global' ? identity.projectHash : targetProjectHash,
+          dedupeKey,
+          version: nextVersion,
+          title: `${cluster.kind}: ${cluster.label}`,
           confidence: cluster.confidence,
           evidenceCount: cluster.evidenceCount,
           sessions: cluster.sessions,
@@ -270,6 +395,7 @@ function generateProposals({ cwd = process.cwd(), allProjects = false, minCount 
           estimatedTokenDelta,
           payload,
           evidence: cluster.recentEvidence,
+          lastEval: kindChanged ? null : pendingMatch.lastEval,
           updatedAt: now,
         },
         env
@@ -278,15 +404,18 @@ function generateProposals({ cwd = process.cwd(), allProjects = false, minCount 
       continue;
     }
 
-    const hash = crypto.createHash('sha256').update(`${cluster.clusterKey}:${cluster.kind}`).digest('hex').slice(0, 8);
+    const hash = crypto.createHash('sha256').update(dedupeKey).digest('hex').slice(0, 8);
     const id = sanitizeId(`prop-${cluster.kind}-${slugify(cluster.label, 20)}-${hash}`);
     const proposal = saveProposal(
       {
         id,
+        dedupeKey,
         clusterKey: cluster.clusterKey,
-        projectHash: identity.projectHash,
+        projectHash: targetProjectHash === 'global' ? identity.projectHash : targetProjectHash,
+        targetProjectHash,
         kind: cluster.kind,
-        scope: cluster.recommendedScope,
+        scope,
+        version: 1,
         status: 'pending',
         title: `${cluster.kind}: ${cluster.label}`,
         canonicalType: cluster.canonicalType,
@@ -364,6 +493,10 @@ module.exports = {
   getSnapshotsDir,
   getOverridesPath,
   getTelemetryPath,
+  buildProposalDedupeKey,
+  validateProposalPayload,
+  isOverrideEffectiveForProject,
+  loadEffectiveOverrides,
   estimateTokens,
   readOverrides,
   writeOverrides,

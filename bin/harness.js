@@ -263,6 +263,13 @@ function handleMemoryCommand(positionals, opts, env) {
     if (!id) throw new Error('memory promote requires <id>');
     const res = memory.promoteInstinct(id, { cwd, env });
     console.log(JSON.stringify(res, null, 2));
+    if (!res.promoted) {
+      const reasons = Array.isArray(res.reasons) && res.reasons.length > 0
+        ? res.reasons.join('; ')
+        : 'Blocked by Governed RSI Eval-Gate';
+      console.error(`Blocked promotion of "${id}": ${reasons}`);
+      process.exitCode = 1;
+    }
     return;
   }
 

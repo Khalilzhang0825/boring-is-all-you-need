@@ -935,9 +935,15 @@ function handleStop(event, options = {}) {
     if (options.guardResult) {
       recordGuardObservation(event, options.guardResult, options);
     }
-    // Governed RSI: Stop observes only and never silently activates instincts unless explicitly opted in.
+    // Governed RSI: HARNESS_EVOLVE_AUTO_INSTINCT=1 is deprecated and downgraded to pending proposal generation only (never silent activation).
     if (env.HARNESS_EVOLVE_AUTO_INSTINCT === '1') {
-      memory.evaluateSessionObservations({ cwd, sessionId, env });
+      const evolve = require('../evolve');
+      const propRes = evolve.generateProposals({ cwd, env });
+      const count = (propRes.created ? propRes.created.length : 0) + (propRes.updated ? propRes.updated.length : 0);
+      warnings.push(
+        `[Deprecation] HARNESS_EVOLVE_AUTO_INSTINCT=1 is deprecated and no longer silently activates instincts; ` +
+        `generated ${count} pending Governed RSI proposal(s) for explicit review instead.`
+      );
     }
   }
 

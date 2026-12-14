@@ -403,21 +403,23 @@ test('observations heuristically promote to instincts, promote to global, and pr
   assert.equal(inst.scope, 'project');
   assert.ok(inst.confidence >= 0.4 && inst.confidence <= 0.7);
 
-  // Single project < 0.8 -> autoEligible false
+  // Single project -> blocked by Governed RSI Eval-Gate (requires >= 2 projects for global promotion)
   const lowPromo = memory.promoteInstinct(inst.id, { cwd: sb.projA, env: sb.env });
-  assert.equal(lowPromo.promoted, true);
+  assert.equal(lowPromo.promoted, false);
+  assert.equal(lowPromo.blocked, true);
   assert.equal(lowPromo.autoEligible, false);
 
-  // Seen in 2+ projects -> autoEligible true
+  // Seen in 2+ projects -> passes Eval-Gate and promotes cleanly to global
   memory.upsertInstinct(
-    { id: 'shared-rule', title: 'Shared rule', scope: 'project', confidence: 0.55, action: 'Check null' },
+    { id: 'shared-rule', title: 'Shared rule', scope: 'project', confidence: 0.75, action: 'Check null before dereferencing' },
     { cwd: sb.projA, env: sb.env }
   );
   memory.upsertInstinct(
-    { id: 'shared-rule', title: 'Shared rule', scope: 'project', confidence: 0.55, action: 'Check null' },
+    { id: 'shared-rule', title: 'Shared rule', scope: 'project', confidence: 0.75, action: 'Check null before dereferencing' },
     { cwd: sb.projB, env: sb.env }
   );
   const crossPromo = memory.promoteInstinct('shared-rule', { cwd: sb.projA, env: sb.env });
+  assert.equal(crossPromo.promoted, true);
   assert.equal(crossPromo.autoEligible, true);
 
   // Backdate and prune

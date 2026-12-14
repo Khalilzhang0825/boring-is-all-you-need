@@ -873,13 +873,25 @@ test('Full sandbox lifecycle in --home <tmp>: install --apply, idempotency, doct
 
   // Seed an instinct via core/memory so instincts/promote/prune CLI subcommands exercise real data
   const { upsertInstinct } = require('../core/memory');
+  const dataEnv = { ...process.env, HARNESS_DATA_DIR: path.join(tmpHome, '.local', 'share', 'boring-harness') };
   const seeded = upsertInstinct(
     { id: 'cli-test-instinct', title: 'CLI test instinct', scope: 'project', confidence: 0.85, action: 'Check JSON' },
-    { cwd: REPO_ROOT, env: { ...process.env, HARNESS_DATA_DIR: path.join(tmpHome, '.local', 'share', 'boring-harness') } }
+    { cwd: REPO_ROOT, env: dataEnv }
   );
   const memInstincts = runCli(['memory', 'instincts', '--home', tmpHome]);
   assert.equal(memInstincts.status, 0, memInstincts.stderr);
   assert.ok(JSON.parse(memInstincts.stdout).some((item) => item.id === seeded.id));
+
+  // Single-project memory promote must be blocked by Eval-Gate with non-zero exit code
+  const memPromoteBlocked = runCli(['memory', 'promote', seeded.id, '--home', tmpHome]);
+  assert.notEqual(memPromoteBlocked.status, 0);
+  assert.equal(JSON.parse(memPromoteBlocked.stdout).promoted, false);
+
+  // With multi-project evidence (>= 2 projects), memory promote passes Eval-Gate cleanly
+  upsertInstinct(
+    { id: 'cli-test-instinct', title: 'CLI test instinct', scope: 'project', confidence: 0.85, action: 'Check JSON' },
+    { cwd: tmpHome, env: dataEnv }
+  );
   const memPromote = runCli(['memory', 'promote', seeded.id, '--home', tmpHome]);
   assert.equal(memPromote.status, 0, memPromote.stderr);
   assert.equal(JSON.parse(memPromote.stdout).promoted, true);
