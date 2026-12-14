@@ -15,6 +15,7 @@ const {
   formatFrontmatter,
 } = require('./paths');
 const { redactPotentialSecrets, redactSecretsInValue } = require('./secrets');
+const { recordProjectMeta } = require('./user-memory');
 
 const ELIGIBLE_OBS_TYPES = new Map([
   ['error-fix', 'error-fix'],
@@ -306,6 +307,7 @@ function recordObservation({ cwd = process.cwd(), sessionId, type, summary, deta
     detail: redactedDetail,
   };
   fs.appendFileSync(obsPath, `${JSON.stringify(observation)}\n`, 'utf8');
+  recordProjectMeta(identity, env);
   return { recorded: true, path: obsPath, observation };
 }
 

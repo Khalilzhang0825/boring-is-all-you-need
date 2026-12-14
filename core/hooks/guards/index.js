@@ -1,7 +1,5 @@
 'use strict';
 
-const fs = require('node:fs');
-const path = require('node:path');
 const { allowResult, blockResult, extractToolInput } = require('./utils');
 const { loadEffectiveOverrides } = require('../../evolve/proposals');
 const { scanSilentFailures } = require('./silent-failure-detector');

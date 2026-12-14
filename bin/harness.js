@@ -53,6 +53,15 @@ Global Options:
  * @param {string[]} argv
  * @returns {{ cmd: string, positionals: string[], opts: Record<string, string | boolean> }}
  */
+function parseBooleanFlag(value, defaultValue = false) {
+  if (value === undefined || value === null) return defaultValue;
+  if (typeof value === 'boolean') return value;
+  const norm = String(value).trim().toLowerCase();
+  if (norm === '' || norm === 'true' || norm === '1' || norm === 'yes' || norm === 'on') return true;
+  if (norm === 'false' || norm === '0' || norm === 'no' || norm === 'off') return false;
+  return Boolean(value);
+}
+
 function parseArgs(argv) {
   const opts = {};
   const positionals = [];
@@ -179,7 +188,7 @@ function handleMemoryCommand(positionals, opts, env) {
         kind: typeof opts.kind === 'string' ? opts.kind : undefined,
         tags,
         sourceHost: typeof opts.host === 'string' ? opts.host : 'cli',
-        pinned: opts.pin !== undefined ? Boolean(opts.pin) : true,
+        pinned: parseBooleanFlag(opts.pin, true),
       },
       { cwd, env }
     );
@@ -252,11 +261,31 @@ function handleMemoryCommand(positionals, opts, env) {
   if (sub === 'rollback') {
     const snapshotId = positionals[1] || 'latest';
     const hasExplicitScope = typeof opts.scope === 'string' && opts.scope.trim().length > 0;
-    const rawScope = hasExplicitScope ? opts.scope.trim().toLowerCase() : 'all';
-    const scope = rawScope === 'global' ? 'user' : rawScope;
-    const res = hasExplicitScope
-      ? memory.rollbackMemorySnapshot(snapshotId, { scope, cwd, env })
-      : memory.rollbackPreWriteSnapshot(snapshotId, { scope, cwd, env });
+    let resolvedScope = hasExplicitScope ? opts.scope.trim().toLowerCase() : 'all';
+    if (resolvedScope === 'global') resolvedScope = 'user';
+
+    let res;
+    if (hasExplicitScope) {
+      res = memory.rollbackMemorySnapshot(snapshotId, { scope: resolvedScope, cwd, env });
+    } else if (snapshotId === 'latest') {
+      res = memory.rollbackPreWriteSnapshot('latest', { scope: 'all', cwd, env });
+    } else {
+      let matchedScope = null;
+      for (const candidateScope of ['all', 'user', 'project']) {
+        const candidates = memory.listMemorySnapshots({ scope: candidateScope, cwd, env });
+        if (candidates.some((s) => s.snapshotId === snapshotId || s.snapshotId.startsWith(snapshotId))) {
+          matchedScope = candidateScope;
+          break;
+        }
+      }
+      if (matchedScope) {
+        resolvedScope = matchedScope;
+        res = memory.rollbackPreWriteSnapshot(snapshotId, { scope: matchedScope, cwd, env });
+      } else {
+        res = { ok: false, error: `Snapshot not found across scopes (all, user, project): ${snapshotId}` };
+      }
+    }
+
     if (opts.json) {
       console.log(JSON.stringify(res, null, 2));
       if (!res.ok) process.exitCode = 1;
@@ -267,18 +296,30 @@ function handleMemoryCommand(positionals, opts, env) {
     }
     const restoredCount = Array.isArray(res.restoredFiles) ? res.restoredFiles.length : (res.restoredFiles || 0);
     const removedCount = Array.isArray(res.removedFiles) ? res.removedFiles.length : (res.removedFiles || 0);
-    console.log(`Rolled back ${res.scope || scope} memory to snapshot ${res.snapshotId} (restored=${restoredCount}, removed=${removedCount})`);
+    console.log(`Rolled back ${res.scope || resolvedScope} memory to snapshot ${res.snapshotId} (restored=${restoredCount}, removed=${removedCount})`);
     return;
   }
 
   if (sub === 'snapshots') {
-    const rawScope = typeof opts.scope === 'string' ? opts.scope : 'user';
-    const scope = rawScope === 'global' ? 'user' : rawScope;
-    const list = memory.listMemorySnapshots({ scope, cwd, env });
+    const hasExplicitScope = typeof opts.scope === 'string' && opts.scope.trim().length > 0;
+    let scopeLabel = 'all, user, project';
+    let list;
+    if (hasExplicitScope) {
+      const rawScope = opts.scope.trim().toLowerCase();
+      const scope = rawScope === 'global' ? 'user' : rawScope;
+      scopeLabel = scope;
+      list = memory.listMemorySnapshots({ scope, cwd, env });
+    } else {
+      list = [
+        ...memory.listMemorySnapshots({ scope: 'all', cwd, env }),
+        ...memory.listMemorySnapshots({ scope: 'user', cwd, env }),
+        ...memory.listMemorySnapshots({ scope: 'project', cwd, env }),
+      ].sort((a, b) => String(b.createdAt || b.snapshotId).localeCompare(String(a.createdAt || a.snapshotId)));
+    }
     if (opts.json) {
       console.log(JSON.stringify(list, null, 2));
     } else if (list.length === 0) {
-      console.log(`No memory snapshots found for scope "${scope}".`);
+      console.log(`No memory snapshots found for scope "${scopeLabel}".`);
     } else {
       for (const s of list) {
         console.log(`- ${s.snapshotId} [${s.scope}] files=${s.fileCount} reason=${s.reason || 'n/a'} at=${s.createdAt}`);
@@ -447,9 +488,10 @@ function handleMemoryCommand(positionals, opts, env) {
       } else if (!res.ok) {
         console.log(`Distillation rejected: ${(res.errors || []).join('; ')}`);
       } else if (res.dryRun) {
-        console.log(`Distillation dry-run valid: digests=${res.planned.digests}, user=${res.planned.userMemories}, project=${res.planned.projectMemories}`);
+        console.log(`Distillation dry-run valid: digests=${res.planned.digests}, user=${res.planned.userMemories}, project=${res.planned.projectMemories}, rsiCandidates=${res.planned.rsiCandidates || 0}`);
       } else {
-        console.log(`Distillation applied (digests=${res.applied.digests.length}, user=${res.applied.userMemories.length}, project=${res.applied.projectMemories.length}, pendingSessions=${res.pendingSessions})`);
+        const rsiCount = Array.isArray(res.applied.rsiCandidates) ? res.applied.rsiCandidates.length : 0;
+        console.log(`Distillation applied (digests=${res.applied.digests.length}, user=${res.applied.userMemories.length}, project=${res.applied.projectMemories.length}, rsiCandidates=${rsiCount}, pendingSessions=${res.pendingSessions})`);
       }
       if (!res.ok) process.exitCode = 1;
       return;

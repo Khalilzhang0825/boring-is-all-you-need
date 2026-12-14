@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { redactAndTruncate } = require('../../memory/secrets');
 
 const MAX_RECENT_TOOLS = 5;
 const MAX_PENDING_CONTEXT = 20;
@@ -85,7 +86,7 @@ function normalizeLastToolAttempt(raw) {
     attemptId: raw.attemptId.slice(0, 64),
     toolName: typeof raw.toolName === 'string' ? raw.toolName.slice(0, 64) : '',
     filePath: typeof raw.filePath === 'string' ? raw.filePath.slice(0, 300) : '',
-    command: typeof raw.command === 'string' ? raw.command.slice(0, 200) : '',
+    command: typeof raw.command === 'string' ? redactAndTruncate(raw.command, 200) : '',
     startedAt: typeof raw.startedAt === 'string' ? raw.startedAt : '',
   };
 }

@@ -376,7 +376,7 @@ function releaseWorkerLock(lockPath, token) {
     if (!fs.existsSync(lockPath)) return;
     if (token) {
       const parsed = tryParseJson(fs.readFileSync(lockPath, 'utf8'));
-      if (parsed.ok && parsed.value && parsed.value.token && parsed.value.token !== token) {
+      if (!parsed.ok || !parsed.value || parsed.value.token !== token) {
         return;
       }
     }
@@ -459,10 +459,12 @@ function tokenizeCommandTemplate(template) {
 }
 
 function expandCommandPlaceholders(value, vars) {
+  const promptFile = String((vars && vars.promptFile) || '');
+  const cwd = String((vars && vars.cwd) || '');
   return String(value || '')
-    .replace(/\{\{promptFile\}\}/g, vars.promptFile)
-    .replace(/\{\{inputFile\}\}/g, vars.promptFile)
-    .replace(/\{\{cwd\}\}/g, vars.cwd);
+    .replace(/\{\{promptFile\}\}/g, () => promptFile)
+    .replace(/\{\{inputFile\}\}/g, () => promptFile)
+    .replace(/\{\{cwd\}\}/g, () => cwd);
 }
 
 /**

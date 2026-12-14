@@ -9,6 +9,7 @@ const {
   appendPendingContext,
 } = require('./lib/state');
 const lifecycle = require('./lifecycle');
+const { redactAndTruncate } = require('../memory/secrets');
 
 function createAllowResult() {
   return {
@@ -168,7 +169,7 @@ function dispatchEvent(rawEvent, options = {}) {
         attemptId,
         toolName: event.toolName || '',
         filePath: String((event.toolInput && (event.toolInput.filePath || event.toolInput.file_path || event.toolInput.path)) || ''),
-        command: String((event.toolInput && (event.toolInput.command || event.toolInput.cmd)) || '').slice(0, 200),
+        command: redactAndTruncate(String((event.toolInput && (event.toolInput.command || event.toolInput.cmd)) || ''), 200),
         startedAt: new Date().toISOString(),
       };
       const guardsApi = getGuardsApi(options);

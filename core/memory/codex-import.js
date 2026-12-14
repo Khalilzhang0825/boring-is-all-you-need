@@ -347,7 +347,14 @@ function importCodexMemory({
       continue;
     }
 
-    const wrappedBody = wrapReadOnlyReference(cleanBody, { origin: `codex-import:${rawItem.sourceFile}` }, { pipeline: resolvedPipeline });
+    const wrapMeta = { origin: `codex-import:${rawItem.sourceFile}` };
+    const sampleWrapped = wrapReadOnlyReference('X', wrapMeta, { pipeline: resolvedPipeline });
+    const wrapperOverhead = Math.max(0, sampleWrapped.length - 1);
+    const maxInnerBodyChars = Math.max(200, 4000 - wrapperOverhead);
+    const boundedBody = cleanBody.length > maxInnerBodyChars
+      ? `${cleanBody.slice(0, Math.max(1, maxInnerBodyChars - '\n...[truncated]'.length)).trimEnd()}\n...[truncated]`
+      : cleanBody;
+    const wrappedBody = wrapReadOnlyReference(boundedBody, wrapMeta, { pipeline: resolvedPipeline });
     const importHash = computeImportFingerprint(scope, cleanTitle, wrappedBody);
     const titleBodyKey = `${scope}:${titleKey}:${wrappedBody.trim()}`;
 

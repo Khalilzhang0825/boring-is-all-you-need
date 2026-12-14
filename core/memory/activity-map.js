@@ -201,7 +201,8 @@ function parseHistoricalSessionMetadata(sessionDir, projectHash) {
   const latestPath = path.join(sessionDir, 'latest-session.md');
   if (!fs.existsSync(latestPath)) return null;
   const content = fs.readFileSync(latestPath, 'utf8');
-  const titleMatch = /^#\s+Session Snapshot\s+\((.+)\)$/m.exec(content);
+  // Support both current Session Checkpoint/Digest headings and legacy v4.1 Session Snapshot files on disk.
+  const titleMatch = /^#\s+Session (?:Checkpoint|Digest|Snapshot)\s+\((.+)\)$/m.exec(content);
   const rootMatch = /^-\s*projectRoot:\s*(.+)$/m.exec(content);
   const tsMatch = /^-\s*timestamp:\s*(.+)$/m.exec(content);
   const msgSection = /## Recent User Messages\r?\n([\s\S]*?)(?:\r?\n## |\s*$)/.exec(content);

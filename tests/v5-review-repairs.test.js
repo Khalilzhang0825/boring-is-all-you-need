@@ -828,3 +828,446 @@ test('Repair #9c: worker lock handles ENOENT gracefully and avoids evicting a li
   assert.equal(bodyOversizeRes.ok, false);
   assert.equal(bodyOversizeRes.code, 'RESPONSE_TOO_LARGE');
 });
+
+// ============================================================================
+// Round 2 Review Repairs
+// ============================================================================
+
+test('Round 2 #1: state.lastToolAttempt redacts inline secrets before persisting to runtime state', (t) => {
+  const sb = makeSandbox(t, 'harness-r2-last-attempt-');
+  const { loadState, saveState, getStateFilePath } = require(path.join(REPO_ROOT, 'core', 'hooks', 'lib', 'state'));
+
+  const secretToken = 'ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789';
+  const bearerToken = 'sk-proj-SecretKeyValue1234567890ABCDEFGHIJKLMN';
+  const padding = 'x'.repeat(150);
+  // Secret straddles char 200 to prove redaction happens BEFORE truncation
+  const straddlingCmd = `echo ${padding} OPENAI_API_KEY=${bearerToken} && curl -H "Authorization: Bearer ${secretToken}" https://api.example.com`;
+
+  dispatchEvent(
+    {
+      host: 'claude',
+      eventName: 'PreToolUse',
+      sessionId: 'r2-sec-sess',
+      cwd: sb.projA,
+      toolName: 'Bash',
+      toolInput: { command: straddlingCmd },
+    },
+    { env: sb.env, resolveDataDir: memory.resolveDataDir }
+  );
+
+  const stateFile = getStateFilePath('r2-sec-sess', { env: sb.env, resolveDataDir: memory.resolveDataDir });
+  assert.equal(fs.existsSync(stateFile), true, 'runtime state file should exist');
+  const rawDisk = fs.readFileSync(stateFile, 'utf8');
+  assert.equal(rawDisk.includes(secretToken), false, 'ghp token must never persist to runtime state');
+  assert.equal(rawDisk.includes(bearerToken), false, 'sk-proj token must never persist to runtime state');
+  assert.equal(rawDisk.includes('SecretKeyValue123456'), false, 'partial secret straddling 200-char boundary must not leak');
+
+  // Direct saveState / normalizeLastToolAttempt defense-in-depth check
+  const directState = loadState('r2-sec-direct', { env: sb.env, resolveDataDir: memory.resolveDataDir });
+  directState.lastToolAttempt = {
+    attemptId: 'att-direct-1',
+    toolName: 'Bash',
+    filePath: '',
+    command: `GH_TOKEN=${secretToken} gh api /user`,
+    startedAt: new Date().toISOString(),
+  };
+  saveState('r2-sec-direct', directState, { env: sb.env, resolveDataDir: memory.resolveDataDir });
+  const directDisk = fs.readFileSync(
+    getStateFilePath('r2-sec-direct', { env: sb.env, resolveDataDir: memory.resolveDataDir }),
+    'utf8'
+  );
+  assert.equal(directDisk.includes(secretToken), false, 'saveState must redact raw secrets in lastToolAttempt.command');
+});
+
+test('Round 2 #6: collectUserMessage redacts secrets BEFORE truncating at 300 chars', (t) => {
+  const sb = makeSandbox(t, 'harness-r2-user-msg-');
+  const transcriptPath = path.join(sb.root, 'transcript.jsonl');
+  const secretValue = 'ghp_BoundarySecretToken9876543210ZYXWVUTSRQP';
+  // Place secret right across the 300-char boundary (starts at ~285)
+  const prefix = 'a'.repeat(280);
+  const userText = `${prefix} token=${secretValue} trailing notes`;
+  fs.writeFileSync(
+    transcriptPath,
+    `${JSON.stringify({ type: 'user', message: { role: 'user', content: userText } })}\n`,
+    'utf8'
+  );
+
+  const usage = memory.readTranscriptUsage(transcriptPath, { env: sb.env });
+  assert.equal(usage.recentUserMessages.length, 1);
+  const captured = usage.recentUserMessages[0];
+  assert.equal(captured.includes('ghp_Boundary'), false, 'secret prefix straddling 300 chars must be redacted BEFORE truncation');
+  assert.equal(captured.includes('BoundarySecret'), false, 'partial secret straddling 300 chars must not leak');
+  assert.ok(captured.length <= 300, 'captured user message must still respect 300-char limit');
+});
+
+test('Round 2 #2: distill --apply creates composite all snapshot and aligns with memory snapshots & memory rollback', (t) => {
+  const sb = makeSandbox(t, 'harness-r2-distill-rollback-');
+  const { execFileSync } = require('node:child_process');
+  const cliPath = path.join(REPO_ROOT, 'bin', 'harness.js');
+  const runCli = (args, cwd = sb.projA) =>
+    execFileSync(process.execPath, [cliPath, ...args], {
+      cwd,
+      env: sb.env,
+      encoding: 'utf8',
+    });
+
+  // 1. Seed an existing Day-1 composite snapshot + newer Pinned Memory before distill
+  memory.createMemorySnapshot({ scope: 'all', cwd: sb.projA, reason: 'day1-import', env: sb.env });
+  const pinned = memory.rememberMemory(
+    { title: 'My Day 10 Pinned Pref', body: 'Always prefer pnpm for TypeScript workspaces', scope: 'user', pinned: true },
+    { cwd: sb.projA, env: sb.env }
+  );
+  assert.ok(pinned.id);
+
+  // 2. Apply distillation via CLI (`harness memory distill --apply`)
+  const payloadPath = path.join(sb.root, 'distill-payload.json');
+  fs.writeFileSync(
+    payloadPath,
+    JSON.stringify({
+      sessionDigests: [{ title: 'Day 14 Digest', body: 'Refactored payment gateway retries.' }],
+      userMemoryUpdates: [{ title: 'Distilled Habit', body: 'Keep PR descriptions concise with bullet points.' }],
+      projectMemoryUpdates: [{ title: 'Gateway Retry Policy', body: 'Retry idempotent calls up to 3 times.' }],
+    }),
+    'utf8'
+  );
+  const applyOut = runCli(['memory', 'distill', '--apply', payloadPath, '--json']);
+  const applyRes = JSON.parse(applyOut);
+  assert.equal(applyRes.ok, true);
+  assert.ok(applyRes.snapshots.all && applyRes.snapshots.all.snapshotId, 'applyDistillationOutput must create a composite scope=all snapshot by default');
+
+  // 3. `harness memory snapshots` without --scope lists across all, user, and project with scope labels
+  const snapsText = runCli(['memory', 'snapshots']);
+  assert.match(snapsText, /\[all\]/);
+  assert.match(snapsText, /\[user\]/);
+  assert.match(snapsText, /\[project\]/);
+  const snapsJson = JSON.parse(runCli(['memory', 'snapshots', '--json']));
+  const scopesSeen = new Set(snapsJson.map((s) => s.scope));
+  assert.equal(scopesSeen.has('all'), true);
+  assert.equal(scopesSeen.has('user'), true);
+  assert.equal(scopesSeen.has('project'), true);
+
+  // 4. Default `harness memory rollback` undoes the Day-14 distillation atomically WITHOUT deleting the Day-10 Pinned Memory!
+  const rbRes = JSON.parse(runCli(['memory', 'rollback', '--json']));
+  assert.equal(rbRes.ok, true);
+  assert.equal(rbRes.snapshotId, applyRes.snapshots.all.snapshotId);
+
+  const userAfter = memory.listMemoryEntries({ cwd: sb.projA, scope: 'user', status: 'active', env: sb.env });
+  const projAfter = memory.listMemoryEntries({ cwd: sb.projA, scope: 'project', status: 'active', env: sb.env });
+  assert.ok(userAfter.some((e) => e.id === pinned.id), 'Day-10 Pinned Memory MUST survive rollback of Day-14 distillation');
+  assert.equal(userAfter.some((e) => e.title === 'Distilled Habit'), false, 'distilled user memory must be removed by rollback');
+  assert.equal(projAfter.some((e) => e.title === 'Gateway Retry Policy'), false, 'distilled project memory must be removed by rollback');
+
+  // 5. Rolling back a specific non-all snapshotId (e.g., a project-scoped snapshot) WITHOUT --scope resolves across scopes
+  const projSnap = memory.createMemorySnapshot({ scope: 'project', cwd: sb.projA, reason: 'manual-proj', env: sb.env });
+  memory.rememberMemory({ title: 'Temp Project Fact', body: 'Temporary note to roll back', scope: 'project' }, { cwd: sb.projA, env: sb.env });
+  const specificRb = JSON.parse(runCli(['memory', 'rollback', projSnap.snapshotId, '--json']));
+  assert.equal(specificRb.ok, true);
+  assert.equal(specificRb.scope, 'project');
+  assert.equal(specificRb.snapshotId, projSnap.snapshotId);
+  const projAfterSpecific = memory.listMemoryEntries({ cwd: sb.projA, scope: 'project', status: 'active', env: sb.env });
+  assert.equal(projAfterSpecific.some((e) => e.title === 'Temp Project Fact'), false);
+});
+
+test('Round 2 #5: applyDistillationOutput forwards redacted norm.rsiCandidates into project Governed RSI observations without auto-promoting', (t) => {
+  const sb = makeSandbox(t, 'harness-r2-rsi-candidates-');
+  const { collectObservations } = require(path.join(REPO_ROOT, 'core', 'evolve', 'cluster'));
+  const { listProposals } = require(path.join(REPO_ROOT, 'core', 'evolve', 'proposals'));
+  const { listInstincts } = require(path.join(REPO_ROOT, 'core', 'memory', 'instincts'));
+
+  const payload = {
+    projectMemoryUpdates: [{ title: 'Build note', body: 'Run npm run build before packaging.' }],
+    rsiCandidates: [
+      {
+        type: 'user-correction',
+        summary: 'Never use --force-with-lease without checking upstream; token=ghp_1234567890abcdefghijklmnopqrstuvwx',
+        fixHint: 'Run git fetch before pushing',
+      },
+      'Always verify migrations against staging schema before merge',
+    ],
+  };
+
+  // Dry-run must NOT persist observations, and must report planned.rsiCandidates
+  const dryRes = memory.applyDistillationOutput(payload, { cwd: sb.projA, dryRun: true, env: sb.env });
+  assert.equal(dryRes.ok, true);
+  assert.equal(dryRes.planned.rsiCandidates, 2);
+  assert.equal(collectObservations({ cwd: sb.projA, env: sb.env }).entries.length, 0);
+
+  // Real apply forwards redacted candidates into project-scoped observations (never auto-promoting)
+  const applyRes = memory.applyDistillationOutput(payload, { cwd: sb.projA, source: 'host-agent', env: sb.env });
+  assert.equal(applyRes.ok, true);
+  assert.equal(Array.isArray(applyRes.applied.rsiCandidates), true);
+  assert.equal(applyRes.applied.rsiCandidates.length, 2);
+
+  const obs = collectObservations({ cwd: sb.projA, env: sb.env }).entries;
+  assert.equal(obs.length, 2, 'both rsiCandidates must be persisted as project observations');
+  const serializedObs = JSON.stringify(obs);
+  assert.equal(serializedObs.includes('ghp_1234567890abcdefghijklmnopqrstuvwx'), false, 'secrets in rsiCandidates must be redacted before disk');
+  assert.equal(listInstincts({ cwd: sb.projA, scope: 'all', env: sb.env }).length, 0, 'rsiCandidates must NEVER auto-promote instincts');
+  assert.equal(listProposals({ env: sb.env }).filter((p) => p.status === 'promoted').length, 0);
+});
+
+test('Round 2 #8c: applyDistillationOutput enforces Private Workspace isolation and skips global User Memory / Summary / Activity Map writes', (t) => {
+  const sb = makeSandbox(t, 'harness-r2-distill-private-');
+  const privateRepo = path.join(sb.root, 'secret-client-repo');
+  fs.mkdirSync(privateRepo, { recursive: true });
+  fs.writeFileSync(path.join(privateRepo, '.harness-private'), 'private\n', 'utf8');
+
+  const res = memory.applyDistillationOutput(
+    {
+      sessionDigests: [{ title: 'Private Audit Digest', body: 'Reviewed internal billing compliance.' }],
+      userMemoryUpdates: [{ title: 'Should Not Leak Global', body: 'Private repo user preference leak attempt.' }],
+      projectMemoryUpdates: [{ title: 'Private Billing Rule', body: 'Use internal billing schema v3.' }],
+      memorySummary: '## Stable Preferences\n- Secret client habit should never reach global summary',
+    },
+    { cwd: privateRepo, source: 'host-agent', env: sb.env }
+  );
+
+  assert.equal(res.ok, true);
+  assert.equal(res.applied.userMemories.length, 0, 'must skip global User Memory writes inside a Private Workspace');
+  assert.equal(res.applied.projectMemories.length, 1, 'project-local memory writes stay isolated inside Private Workspace');
+  assert.equal(res.applied.digests.length, 1, 'project-local digests stay isolated inside Private Workspace');
+  assert.ok(
+    res.warnings.some((w) => /Private Workspace/i.test(w)),
+    'must include explicit Private Workspace warning'
+  );
+
+  const userEntries = memory.listMemoryEntries({ cwd: sb.projA, scope: 'user', status: 'active', env: sb.env });
+  assert.equal(userEntries.length, 0, 'global User Memory must remain untouched');
+  const summaryPath = path.join(sb.dataDir, 'user', 'memory_summary.md');
+  assert.equal(fs.existsSync(summaryPath), false, 'global memory_summary.md must not be written from a Private Workspace');
+  const activityMap = memory.loadActivityMap({ env: sb.env });
+  assert.equal(activityMap.some((p) => p.projectRoot && p.projectRoot.includes('secret-client-repo')), false);
+});
+
+test('Round 2 #3: cross-project RSI collectObservations and propose --all-projects exclude Private Workspaces (.harness-private and local config)', (t) => {
+  const sb = makeSandbox(t, 'harness-r2-rsi-private-');
+  const { observePattern, generateProposals } = require(path.join(REPO_ROOT, 'core', 'evolve'));
+  const { collectObservations } = require(path.join(REPO_ROOT, 'core', 'evolve', 'cluster'));
+
+  const privMarkerRepo = path.join(sb.root, 'priv-marker-repo');
+  const privConfigRepo = path.join(sb.root, 'priv-config-repo');
+  fs.mkdirSync(privMarkerRepo, { recursive: true });
+  fs.mkdirSync(privConfigRepo, { recursive: true });
+  fs.writeFileSync(path.join(privMarkerRepo, '.harness-private'), 'confidential\n', 'utf8');
+  memory.addPrivateWorkspace(privConfigRepo, { env: sb.env, reason: 'Confidential client repo' });
+
+  // Record matching cross-session user-correction in public projA AND in both Private Workspaces
+  for (const sId of ['s1', 's2']) {
+    observePattern({
+      cwd: sb.projA,
+      sessionId: sId,
+      type: 'user-correction',
+      summary: 'Always use parameterized queries in billing repository',
+      env: sb.env,
+    });
+    observePattern({
+      cwd: privMarkerRepo,
+      sessionId: `${sId}-m`,
+      type: 'user-correction',
+      summary: 'Always use parameterized queries in billing repository (SECRET_MARKER_HINT)',
+      env: sb.env,
+    });
+    observePattern({
+      cwd: privConfigRepo,
+      sessionId: `${sId}-c`,
+      type: 'user-correction',
+      summary: 'Always use parameterized queries in billing repository (SECRET_CONFIG_HINT)',
+      env: sb.env,
+    });
+  }
+
+  const collected = collectObservations({ cwd: sb.projA, allProjects: true, env: sb.env });
+  const serialized = JSON.stringify(collected.entries);
+  assert.equal(serialized.includes('SECRET_MARKER_HINT'), false, '.harness-private workspace observations must be excluded from allProjects');
+  assert.equal(serialized.includes('SECRET_CONFIG_HINT'), false, 'private-workspaces.json observations must be excluded from allProjects');
+
+  const propRes = generateProposals({ cwd: sb.projA, allProjects: true, env: sb.env });
+  const created = [...propRes.created, ...propRes.updated];
+  assert.equal(created.every((p) => p.scope !== 'global'), true, 'Private Workspaces must not inflate project count to promote a global proposal');
+  assert.equal(JSON.stringify(created).includes('SECRET_MARKER_HINT'), false);
+  assert.equal(JSON.stringify(created).includes('SECRET_CONFIG_HINT'), false);
+});
+
+test('Round 2 #4: handleStop automatically generates pending Governed RSI proposals in default mode without auto-promoting', (t) => {
+  const sb = makeSandbox(t, 'harness-r2-stop-propose-');
+  const { observePattern, listProposals } = require(path.join(REPO_ROOT, 'core', 'evolve'));
+  const { listInstincts } = require(path.join(REPO_ROOT, 'core', 'memory', 'instincts'));
+
+  // Seed verified cross-session observations (2 distinct sessions with user-correction)
+  observePattern({
+    cwd: sb.projA,
+    sessionId: 'sess-stop-1',
+    type: 'user-correction',
+    summary: 'Always run database migrations with --dry-run before applying',
+    env: sb.env,
+  });
+  observePattern({
+    cwd: sb.projA,
+    sessionId: 'sess-stop-2',
+    type: 'user-correction',
+    summary: 'Always run database migrations with --dry-run before applying',
+    env: sb.env,
+  });
+
+  // Before Stop, no proposals exist yet
+  assert.equal(listProposals({ env: sb.env }).length, 0);
+
+  // Trigger Stop in DEFAULT mode (no HARNESS_EVOLVE_AUTO_INSTINCT)
+  const stopEnv = { ...sb.env, HARNESS_NOTIFY: 'off' };
+  delete stopEnv.HARNESS_EVOLVE_AUTO_INSTINCT;
+  const stopRes = dispatchEvent(
+    { host: 'claude', eventName: 'Stop', sessionId: 'sess-stop-2', cwd: sb.projA },
+    { env: stopEnv, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.equal(stopRes.decision, 'allow');
+
+  // Pending proposal must now be auto-generated, NEVER auto-promoted
+  const proposals = listProposals({ env: stopEnv });
+  assert.ok(proposals.length >= 1, 'Stop must auto-generate pending Governed RSI proposal from verified observations');
+  assert.equal(proposals.every((p) => p.status === 'pending'), true, 'auto-generated proposals must stay pending');
+  assert.equal(listInstincts({ cwd: sb.projA, scope: 'all', env: stopEnv }).length, 0, 'Stop must NEVER auto-promote instincts');
+
+  // Subsequent SessionStart surfaces the single-line RSI notice automatically
+  const startRes = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 'sess-stop-3', cwd: sb.projA },
+    { env: stopEnv, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(startRes.additionalContext, /\[Governed RSI\] Pending proposal/, 'SessionStart should surface single-line RSI notice for the auto-generated pending proposal');
+});
+
+test('Round 2 #8a: Codex import caps body BEFORE wrapping so ADR-0003 closing boundary marker is never truncated', (t) => {
+  const sb = makeSandbox(t, 'harness-r2-codex-boundary-');
+  const { READONLY_MEMORY_BEGIN, READONLY_MEMORY_END } = require(path.join(REPO_ROOT, 'core', 'memory', 'recall'));
+  const codexDir = path.join(sb.root, 'codex-mem');
+  fs.mkdirSync(codexDir, { recursive: true });
+  const longParagraph = 'Detailed architecture rollout summary line for Codex import testing. '.repeat(90); // > 5,000 chars
+  fs.writeFileSync(
+    path.join(codexDir, 'memory_summary.md'),
+    `## Long Codex Note\n${longParagraph}\n`,
+    'utf8'
+  );
+
+  const res = memory.importCodexMemory({
+    sourceDir: codexDir,
+    cwd: sb.projA,
+    env: sb.env,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.added, 1);
+  const imported = res.items[0];
+  const savedRaw = fs.readFileSync(imported.filePath, 'utf8');
+  assert.equal(savedRaw.includes(READONLY_MEMORY_BEGIN), true, 'saved Codex note must include BEGIN boundary marker');
+  assert.equal(savedRaw.includes(READONLY_MEMORY_END), true, 'saved Codex note must preserve intact END boundary marker even for >4,000 char inputs');
+});
+
+test('Round 2 #8b: releaseWorkerLock fails closed and never unlinks empty, corrupt, or foreign-token lock files', (t) => {
+  const sb = makeSandbox(t, 'harness-r2-worker-lock-');
+  const { releaseWorkerLock } = require(path.join(REPO_ROOT, 'core', 'memory', 'distill-worker'));
+  const lockPath = path.join(sb.root, 'worker.lock');
+
+  // 1. Empty lock file (concurrent worker mid-write between openSync wx and writeFileSync)
+  fs.writeFileSync(lockPath, '', 'utf8');
+  releaseWorkerLock(lockPath, 'stale-worker-token');
+  assert.equal(fs.existsSync(lockPath), true, 'must NOT unlink an empty/mid-write lock file');
+
+  // 2. Corrupt/partial JSON lock file
+  fs.writeFileSync(lockPath, '{"pid":123,"tok', 'utf8');
+  releaseWorkerLock(lockPath, 'stale-worker-token');
+  assert.equal(fs.existsSync(lockPath), true, 'must NOT unlink an unparseable lock file');
+
+  // 3. Different token lock file
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: 999, token: 'live-successor-token' }), 'utf8');
+  releaseWorkerLock(lockPath, 'stale-worker-token');
+  assert.equal(fs.existsSync(lockPath), true, 'must NOT unlink a lock owned by another token');
+
+  // 4. Exact matching token unlinks cleanly
+  releaseWorkerLock(lockPath, 'live-successor-token');
+  assert.equal(fs.existsSync(lockPath), false, 'matching token must unlink lock file cleanly');
+});
+
+test('Round 2 #8d: runCommandDriver expands placeholders without String.replace $ special-pattern corruption', async (t) => {
+  const sb = makeSandbox(t, 'harness-r2-dollar-');
+  const { runCommandDriver } = require(path.join(REPO_ROOT, 'core', 'memory', 'distill-worker'));
+  const { EventEmitter } = require('node:events');
+  const trickyCwd = path.join(sb.root, 'dir-$&-$$-project');
+  fs.mkdirSync(trickyCwd, { recursive: true });
+
+  let capturedArgs = null;
+  const fakeSpawn = (exe, args) => {
+    capturedArgs = args;
+    const child = new EventEmitter();
+    child.stdin = { write() {}, end() {}, on() {} };
+    child.stdout = new EventEmitter();
+    child.stdout.setEncoding = () => {};
+    child.stderr = new EventEmitter();
+    child.stderr.setEncoding = () => {};
+    child.kill = () => {};
+    process.nextTick(() => {
+      child.stdout.emit('data', Buffer.from(JSON.stringify({ sessionDigests: [] })));
+      child.emit('close', 0, null);
+    });
+    return child;
+  };
+
+  await runCommandDriver(
+    { promptText: 'test prompt' },
+    {
+      timeoutMs: 5000,
+      command: {
+        executable: 'fake-cli',
+        args: ['--cwd={{cwd}}', '--input={{promptFile}}'],
+      },
+    },
+    { cwd: trickyCwd, env: sb.env, spawnImpl: fakeSpawn }
+  );
+
+  assert.ok(Array.isArray(capturedArgs), 'spawnImpl should have been invoked');
+  assert.equal(capturedArgs[0], `--cwd=${trickyCwd}`, '$& and $$ in cwd must not be expanded by String.replace');
+});
+
+test('Round 2 #8e: CLI harness memory remember parses --pin=false, --pin=0, and --pin=no as unpinned (pinned: false)', (t) => {
+  const sb = makeSandbox(t, 'harness-r2-pin-flag-');
+  const { execFileSync } = require('node:child_process');
+  const cliPath = path.join(REPO_ROOT, 'bin', 'harness.js');
+  const runCli = (args) =>
+    JSON.parse(
+      execFileSync(process.execPath, [cliPath, ...args, '--json'], {
+        cwd: sb.projA,
+        env: sb.env,
+        encoding: 'utf8',
+      })
+    );
+
+  const unpinnedFalse = runCli(['memory', 'remember', 'Use concise logs', '--pin=false']);
+  assert.equal(unpinnedFalse.pinned, false, '--pin=false must produce pinned: false');
+
+  const unpinnedZero = runCli(['memory', 'remember', 'Prefer small PRs', '--pin=0']);
+  assert.equal(unpinnedZero.pinned, false, '--pin=0 must produce pinned: false');
+
+  const unpinnedNo = runCli(['memory', 'remember', 'Run lint before commit', '--pin=no']);
+  assert.equal(unpinnedNo.pinned, false, '--pin=no must produce pinned: false');
+
+  const pinnedTrue = runCli(['memory', 'remember', 'Always run npm test', '--pin=true']);
+  assert.equal(pinnedTrue.pinned, true, '--pin=true must produce pinned: true');
+
+  const pinnedBare = runCli(['memory', 'remember', 'Prefer strict mode', '--pin']);
+  assert.equal(pinnedBare.pinned, true, 'bare --pin must produce pinned: true');
+});
+
+test('Round 2 #7: Standards cleanups remove dead findSecretsStrict export and align Session Digest / Session checkpoint terminology', (t) => {
+  const sb = makeSandbox(t, 'harness-r2-standards-');
+  const bridge = require(path.join(REPO_ROOT, 'core', 'memory', 'phase2-bridge'));
+  assert.equal('findSecretsStrict' in bridge, false, 'unused findSecretsStrict export must be removed from phase2-bridge');
+
+  const preCompactRes = dispatchEvent(
+    { host: 'claude', eventName: 'PreCompact', sessionId: 'std-sess-1', cwd: sb.projA },
+    { env: sb.env, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(preCompactRes.additionalContext, /Session checkpoint saved/, 'PreCompact should use Session checkpoint terminology');
+
+  const startRes = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 'std-sess-2', cwd: sb.projA },
+    { env: sb.env, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(startRes.additionalContext, /## Prior Session Digest/, 'SessionStart should use Prior Session Digest heading');
+});

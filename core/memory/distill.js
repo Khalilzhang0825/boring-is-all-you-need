@@ -14,6 +14,7 @@ const {
 const {
   findSecretsInValue,
   redactPotentialSecrets,
+  redactSecretsInValue,
   redactAndTruncate,
 } = require('./secrets');
 const { isPrivateWorkspace } = require('./private-workspace');
@@ -637,12 +638,53 @@ function writeSessionDigestFile(digest, { cwd, env }) {
   return { ...meta, body: safeBody, filePath };
 }
 
+const ALLOWED_RSI_OBS_TYPES = new Set([
+  'user-correction',
+  'error-fix',
+  'tool-failure',
+  'guard-hit',
+  'guard-block',
+  'guard-warn',
+  'silent-failure',
+]);
+
+function normalizeRsiCandidate(raw, source) {
+  if (typeof raw === 'string') {
+    const summary = redactAndTruncate(raw.trim(), 500);
+    if (!summary) return null;
+    return {
+      type: 'user-correction',
+      summary,
+      detail: { source: `distill:${source}` },
+    };
+  }
+  if (!raw || typeof raw !== 'object') return null;
+  const rawSummary = String(raw.summary || raw.title || raw.action || raw.body || raw.text || '').trim();
+  const summary = redactAndTruncate(rawSummary, 500);
+  if (!summary) return null;
+  const rawType = String(raw.type || 'user-correction').trim().toLowerCase().replace(/_/g, '-');
+  const type = ALLOWED_RSI_OBS_TYPES.has(rawType) ? rawType : 'user-correction';
+  const rawDetail = raw.detail && typeof raw.detail === 'object' ? { ...raw.detail } : {};
+  if (typeof raw.fixHint === 'string' && raw.fixHint.trim()) rawDetail.fixHint = raw.fixHint;
+  if (typeof raw.repairNote === 'string' && raw.repairNote.trim()) rawDetail.repairNote = raw.repairNote;
+  if (typeof raw.ruleId === 'string' && raw.ruleId.trim()) rawDetail.ruleId = raw.ruleId;
+  if (typeof raw.proposalKind === 'string' && raw.proposalKind.trim()) rawDetail.proposalKind = raw.proposalKind;
+  if (typeof raw.guardPattern === 'string' && raw.guardPattern.trim()) rawDetail.guardPattern = raw.guardPattern;
+  if (typeof raw.routePattern === 'string' && raw.routePattern.trim()) rawDetail.routePattern = raw.routePattern;
+  rawDetail.source = `distill:${source}`;
+  return {
+    type,
+    summary,
+    detail: redactSecretsInValue(rawDetail),
+  };
+}
+
 function applyDistillationOutput(payload, {
   cwd = process.cwd(),
   source = 'host-agent',
   dryRun = false,
   rejectSecrets = false,
-  createCompositeSnapshot = false,
+  createCompositeSnapshot = true,
   processedSessions = null,
   processedSessionFiles = [],
   env = process.env,
@@ -658,18 +700,27 @@ function applyDistillationOutput(payload, {
   }
 
   const norm = validation.normalized;
+  const privateStatus = isPrivateWorkspace(cwd, { env });
+  const isPrivate = Boolean(privateStatus && privateStatus.isPrivate);
+  const warnings = [...validation.warnings];
+  if (isPrivate) {
+    warnings.push('Private Workspace detected: skipped global User Memory, Memory Summary, and Recent Activity Map updates');
+  }
+
   if (dryRun) {
     return {
       ok: true,
       dryRun: true,
       source,
-      warnings: validation.warnings,
+      isPrivateWorkspace: isPrivate,
+      warnings,
       protectedPinnedIds: validation.protectedPinnedIds,
       pinnedBlockedCount: validation.pinnedBlockedCount,
       planned: {
         digests: norm.sessionDigests.length,
-        userMemories: norm.userMemoryUpdates.length,
+        userMemories: isPrivate ? 0 : norm.userMemoryUpdates.length,
         projectMemories: norm.projectMemoryUpdates.length,
+        rsiCandidates: norm.rsiCandidates.length,
       },
     };
   }
@@ -677,15 +728,24 @@ function applyDistillationOutput(payload, {
   const identity = resolveProjectIdentity(cwd);
 
   // Always save rolling pre-write snapshots BEFORE mutating memory files!
-  const snapshots = {
-    user: createMemorySnapshot({ scope: 'user', cwd, reason: `distill:${source}`, env }),
-    project: (norm.sessionDigests.length > 0 || norm.projectMemoryUpdates.length > 0)
-      ? createMemorySnapshot({ scope: 'project', cwd, reason: `distill:${source}`, env })
-      : null,
-    ...(createCompositeSnapshot
-      ? { all: createMemorySnapshot({ scope: 'all', cwd, reason: `distill:${source}`, env }) }
-      : {}),
-  };
+  // Inside a Private Workspace, only project-local snapshots are created (never touch global User Memory).
+  const snapshots = isPrivate
+    ? {
+        user: null,
+        project: (norm.sessionDigests.length > 0 || norm.projectMemoryUpdates.length > 0)
+          ? createMemorySnapshot({ scope: 'project', cwd, reason: `distill:${source}`, env })
+          : null,
+        all: null,
+      }
+    : {
+        user: createMemorySnapshot({ scope: 'user', cwd, reason: `distill:${source}`, env }),
+        project: (norm.sessionDigests.length > 0 || norm.projectMemoryUpdates.length > 0)
+          ? createMemorySnapshot({ scope: 'project', cwd, reason: `distill:${source}`, env })
+          : null,
+        ...(createCompositeSnapshot !== false
+          ? { all: createMemorySnapshot({ scope: 'all', cwd, reason: `distill:${source}`, env }) }
+          : {}),
+      };
 
   const appliedDigests = [];
   for (const dig of norm.sessionDigests) {
@@ -693,11 +753,13 @@ function applyDistillationOutput(payload, {
   }
 
   const appliedUser = [];
-  for (const item of norm.userMemoryUpdates) {
-    appliedUser.push(rememberMemory(
-      { ...item, scope: 'user', pinned: false, source: 'distill', sourceHost: source },
-      { cwd, env }
-    ));
+  if (!isPrivate) {
+    for (const item of norm.userMemoryUpdates) {
+      appliedUser.push(rememberMemory(
+        { ...item, scope: 'user', pinned: false, source: 'distill', sourceHost: source },
+        { cwd, env }
+      ));
+    }
   }
 
   const appliedProject = [];
@@ -708,59 +770,92 @@ function applyDistillationOutput(payload, {
     ));
   }
 
-  // Refresh Recent Activity Map BEFORE persisting memory_summary.md so Activity Map is never dropped or stale.
-  refreshActivityMap({ cwd, host: source, env });
-  const summary = buildMemorySummary({ cwd, persist: true, preserveSummaryPinnedLines: true, env });
-
-  // Remove ONLY processed sessions from pendingSessionList (preserving concurrent/overflow sessions).
-  const nextState = loadDistillState({ env });
-  const explicitProcessed = Array.isArray(processedSessions)
-    ? processedSessions
-    : (Array.isArray(payload.processedSessions) ? payload.processedSessions : null);
-
-  if (explicitProcessed !== null) {
-    const processedKeySet = new Set(
-      explicitProcessed
-        .map((item) => {
-          if (typeof item === 'string') return item;
-          if (item && typeof item === 'object') {
-            return makePendingSessionKey(item.projectHash || identity.projectHash, item.sessionId || item.id);
-          }
-          return '';
-        })
-        .filter(Boolean)
-    );
-    nextState.pendingSessionList = nextState.pendingSessionList.filter(
-      (s) => !processedKeySet.has(makePendingSessionKey(s.projectHash, s.sessionId))
-    );
-  } else {
-    // Fallback for manual CLI --apply without explicit processedSessions: remove up to default cap (10)
-    // sessions belonging to the active project so concurrent sessions from other projects or overflow survive.
-    const matchingIndices = [];
-    for (let i = 0; i < nextState.pendingSessionList.length; i += 1) {
-      if (nextState.pendingSessionList[i].projectHash === identity.projectHash) {
-        matchingIndices.push(i);
-      }
+  // Forward redacted RSI candidates strictly into project-scoped Governed RSI observations (never auto-promoting).
+  const appliedRsiCandidates = [];
+  if (Array.isArray(norm.rsiCandidates) && norm.rsiCandidates.length > 0) {
+    const { observePattern } = require('../evolve');
+    for (const rawCandidate of norm.rsiCandidates) {
+      const normalized = normalizeRsiCandidate(rawCandidate, source);
+      if (!normalized) continue;
+      const obsRes = observePattern({
+        cwd,
+        sessionId: `distill-${sanitizeId(source, 'host')}`,
+        type: normalized.type,
+        summary: normalized.summary,
+        detail: normalized.detail,
+        env,
+      });
+      appliedRsiCandidates.push({
+        type: normalized.type,
+        summary: obsRes.observation.summary,
+        projectHash: obsRes.observation.projectHash,
+        path: obsRes.path,
+      });
     }
-    const removeSet = new Set(matchingIndices.slice(-10));
-    nextState.pendingSessionList = nextState.pendingSessionList.filter((_, idx) => !removeSet.has(idx));
   }
 
-  if (Array.isArray(processedSessionFiles) && processedSessionFiles.length > 0) {
-    const mergedFiles = Array.from(new Set([...(nextState.processedSessionFiles || []), ...processedSessionFiles.map(String)]));
-    nextState.processedSessionFiles = mergedFiles.slice(-200);
-  }
+  let summary = null;
+  let pendingSessionsCount = 0;
 
-  nextState.pendingSessions = nextState.pendingSessionList.length;
-  nextState.lastDistilledAt = new Date().toISOString();
-  nextState.lastRemindedCount = nextState.pendingSessions;
-  saveDistillState(nextState, { env });
+  if (!isPrivate) {
+    // Refresh Recent Activity Map BEFORE persisting memory_summary.md so Activity Map is never dropped or stale.
+    refreshActivityMap({ cwd, host: source, env });
+    summary = buildMemorySummary({ cwd, persist: true, preserveSummaryPinnedLines: true, env });
+
+    // Remove ONLY processed sessions from pendingSessionList (preserving concurrent/overflow sessions).
+    const nextState = loadDistillState({ env });
+    const explicitProcessed = Array.isArray(processedSessions)
+      ? processedSessions
+      : (Array.isArray(payload.processedSessions) ? payload.processedSessions : null);
+
+    if (explicitProcessed !== null) {
+      const processedKeySet = new Set(
+        explicitProcessed
+          .map((item) => {
+            if (typeof item === 'string') return item;
+            if (item && typeof item === 'object') {
+              return makePendingSessionKey(item.projectHash || identity.projectHash, item.sessionId || item.id);
+            }
+            return '';
+          })
+          .filter(Boolean)
+      );
+      nextState.pendingSessionList = nextState.pendingSessionList.filter(
+        (s) => !processedKeySet.has(makePendingSessionKey(s.projectHash, s.sessionId))
+      );
+    } else {
+      // Fallback for manual CLI --apply without explicit processedSessions: remove up to default cap (10)
+      // sessions belonging to the active project so concurrent sessions from other projects or overflow survive.
+      const matchingIndices = [];
+      for (let i = 0; i < nextState.pendingSessionList.length; i += 1) {
+        if (nextState.pendingSessionList[i].projectHash === identity.projectHash) {
+          matchingIndices.push(i);
+        }
+      }
+      const removeSet = new Set(matchingIndices.slice(-10));
+      nextState.pendingSessionList = nextState.pendingSessionList.filter((_, idx) => !removeSet.has(idx));
+    }
+
+    if (Array.isArray(processedSessionFiles) && processedSessionFiles.length > 0) {
+      const mergedFiles = Array.from(new Set([...(nextState.processedSessionFiles || []), ...processedSessionFiles.map(String)]));
+      nextState.processedSessionFiles = mergedFiles.slice(-200);
+    }
+
+    nextState.pendingSessions = nextState.pendingSessionList.length;
+    nextState.lastDistilledAt = new Date().toISOString();
+    nextState.lastRemindedCount = nextState.pendingSessions;
+    saveDistillState(nextState, { env });
+    pendingSessionsCount = nextState.pendingSessions;
+  } else {
+    pendingSessionsCount = loadDistillState({ env }).pendingSessions;
+  }
 
   return {
     ok: true,
     dryRun: false,
     source,
-    warnings: validation.warnings,
+    isPrivateWorkspace: isPrivate,
+    warnings,
     secretFindings: validation.secretFindings,
     protectedPinnedIds: validation.protectedPinnedIds,
     pinnedBlockedCount: validation.pinnedBlockedCount,
@@ -769,13 +864,16 @@ function applyDistillationOutput(payload, {
       digests: appliedDigests,
       userMemories: appliedUser,
       projectMemories: appliedProject,
+      rsiCandidates: appliedRsiCandidates,
     },
-    summary: {
-      charCount: summary.charCount,
-      maxChars: summary.maxChars,
-      truncated: summary.truncated,
-    },
-    pendingSessions: nextState.pendingSessions,
+    summary: summary
+      ? {
+          charCount: summary.charCount,
+          maxChars: summary.maxChars,
+          truncated: summary.truncated,
+        }
+      : null,
+    pendingSessions: pendingSessionsCount,
   };
 }
 

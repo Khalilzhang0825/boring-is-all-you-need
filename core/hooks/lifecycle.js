@@ -990,7 +990,7 @@ function handlePreCompact(event, options = {}) {
   }
 
   const preCompactBase = snap && snap.savedPath
-    ? `[PreCompact] Session snapshot saved to ${snap.savedPath}.`
+    ? `[PreCompact] Session checkpoint saved to ${snap.savedPath}.`
     : '';
   return {
     additionalContext: preCompactBase
@@ -1060,10 +1060,12 @@ function handleStop(event, options = {}) {
     if (options.guardResult) {
       recordGuardObservation(event, options.guardResult, options);
     }
-    // Governed RSI: HARNESS_EVOLVE_AUTO_INSTINCT=1 is deprecated and downgraded to pending proposal generation only (never silent activation).
+    // Governed RSI: automatically generate pending proposals from verified cross-session observations on Stop
+    // (strictly pending-only — NEVER silently promotes or activates instincts/overrides).
+    const evolve = require('../evolve');
+    const propRes = evolve.generateProposals({ cwd, env });
+    // HARNESS_EVOLVE_AUTO_INSTINCT=1 is deprecated and downgraded to pending proposal generation only.
     if (env.HARNESS_EVOLVE_AUTO_INSTINCT === '1') {
-      const evolve = require('../evolve');
-      const propRes = evolve.generateProposals({ cwd, env });
       const count = (propRes.created ? propRes.created.length : 0) + (propRes.updated ? propRes.updated.length : 0);
       warnings.push(
         `[Deprecation] HARNESS_EVOLVE_AUTO_INSTINCT=1 is deprecated and no longer silently activates instincts; ` +

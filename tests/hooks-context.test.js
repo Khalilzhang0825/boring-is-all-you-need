@@ -457,7 +457,7 @@ test('H01, H04, H05, H06, H20, H22, and Antigravity PreInvocation flush', (t) =>
     { host: 'claude', eventName: 'PreCompact', sessionId: 's-life', cwd: dataDir, transcriptPath: '/tmp/t.jsonl' },
     { env, memory, resolveDataDir: memory.resolveDataDir }
   );
-  assert.match(preCompactRes.additionalContext, /Session snapshot saved/);
+  assert.match(preCompactRes.additionalContext, /Session checkpoint saved/);
   assert.ok(preCompactRes.warnings.includes('docs/STATUS.md appears stale'));
 
   // Stop (H05 + H20 observe-only under Governed RSI + H22)

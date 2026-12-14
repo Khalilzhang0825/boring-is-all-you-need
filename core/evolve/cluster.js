@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { resolveDataDir, resolveProjectIdentity } = require('../memory/paths');
+const { isPrivateWorkspace, resolveStoredProjectRoot } = require('../memory/private-workspace');
 const {
   ELIGIBLE_OBS_TYPES,
   getProjectInstinctsDir,
@@ -41,6 +42,10 @@ function collectObservations({ cwd = process.cwd(), allProjects = false, env = p
 
   for (const dirent of fs.readdirSync(projectsRoot, { withFileTypes: true })) {
     if (!dirent.isDirectory()) continue;
+    const storedRoot = resolveStoredProjectRoot(dirent.name, env);
+    if (isPrivateWorkspace(storedRoot, { env, projectHash: dirent.name }).isPrivate) {
+      continue;
+    }
     const obsPath = path.join(projectsRoot, dirent.name, 'observations.jsonl');
     if (!fs.existsSync(obsPath)) continue;
     sources.push(obsPath);

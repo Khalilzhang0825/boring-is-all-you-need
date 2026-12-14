@@ -156,7 +156,17 @@ function rememberMemory(input, { cwd = process.cwd(), env = process.env } = {}) 
 
   // Always redact single-line and multi-line secrets BEFORE truncating.
   const safeTitle = redactAndTruncate(rawTitle, maxTitleChars);
-  const safeBody = redactAndTruncate(rawBody, maxBodyChars);
+  let safeBody = redactAndTruncate(rawBody, maxBodyChars);
+  const { READONLY_MEMORY_BEGIN, READONLY_MEMORY_END } = require('./recall');
+  if (
+    rawBody.includes(READONLY_MEMORY_BEGIN) &&
+    rawBody.includes(READONLY_MEMORY_END) &&
+    !safeBody.includes(READONLY_MEMORY_END)
+  ) {
+    const suffix = `\n...[truncated]\n${READONLY_MEMORY_END}`;
+    const room = Math.max(0, maxBodyChars - suffix.length);
+    safeBody = `${safeBody.slice(0, room).trimEnd()}${suffix}`;
+  }
 
   const rawScope = String(opts.scope || 'project').trim().toLowerCase();
   const {

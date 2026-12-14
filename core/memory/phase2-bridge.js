@@ -31,10 +31,6 @@ function resolvePhase2Pipeline(options = {}) {
   return { classifyMod, snapshotsMod, userMemMod, distillMod, activityMapMod, recallMod };
 }
 
-function findSecretsStrict(input) {
-  return typeof input === 'string' ? findPotentialSecrets(input) : findSecretsInValue(input);
-}
-
 function redactSecretsStrict(text) {
   if (!text || typeof text !== 'string') return { text: '', redactedCount: 0, findings: [] };
   const findings = findPotentialSecrets(text);
@@ -250,7 +246,6 @@ module.exports = {
   READONLY_BOUNDARY_END,
   MEMORY_SUMMARY_MAX_CHARS,
   resolvePhase2Pipeline,
-  findSecretsStrict,
   redactSecretsStrict,
   wrapReadOnlyReference,
   classifyEntryScope,
