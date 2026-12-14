@@ -311,22 +311,36 @@ function handleSessionStart(event, options = {}) {
       process.stderr.write(`[harness:session-start] RSI notice skipped: ${err.message}\n`);
     }
   }
+
+  let distillReminder = '';
+  if (typeof memory.getDistillStatus === 'function') {
+    const distillStatus = memory.getDistillStatus({ env });
+    if (distillStatus && distillStatus.shouldRemind) {
+      distillReminder = `[Distillation Hint] ${distillStatus.pendingSessions} substantive session(s) ready to consolidate — run \`harness memory distill --pack\` when convenient.`;
+      if (typeof memory.markDistillReminderShown === 'function') {
+        memory.markDistillReminderShown({ env });
+      }
+    }
+  }
+
+  const combinedFooter = [rsiFooter, distillReminder].filter(Boolean).join('\n');
+
   const bundle = memory.loadSessionStartBundle({
     cwd: event.cwd || process.cwd(),
     targetHost: event.host || 'claude',
     sessionId: (event && event.sessionId) || '',
-    footer: rsiFooter,
+    footer: combinedFooter,
     maxChars,
     env,
   });
 
   let additionalContext = (bundle && bundle.text) || '';
-  if (rsiFooter && !additionalContext.includes(rsiFooter)) {
+  if (combinedFooter && !additionalContext.includes(combinedFooter)) {
     additionalContext = fitFinalContextOutput({
       sections: additionalContext
         ? [{ id: 'bundle', priority: 50, renderOrder: 10, content: additionalContext, allowTruncate: true }]
         : [],
-      footer: rsiFooter,
+      footer: combinedFooter,
       maxChars,
     }).text;
   } else if (additionalContext.length > maxChars) {
@@ -516,6 +530,52 @@ function routeSkillsWithDedup(event, state, env) {
   return formatted || '';
 }
 
+function runPromptMemoryRecall({ event, state, memory, env, contextParts, hookEvent }) {
+  if (!event || !event.prompt) {
+    return;
+  }
+  if (typeof memory.detectExplicitMemoryCue === 'function') {
+    const cue = memory.detectExplicitMemoryCue(event.prompt);
+    if (cue && cue.detected && cue.hint) {
+      contextParts.push(cue.hint);
+    }
+  }
+  if (typeof memory.recall !== 'function') {
+    return;
+  }
+  const seenKeys = state && Array.isArray(state.recalledMemoryKeys)
+    ? state.recalledMemoryKeys
+    : [];
+  const res = memory.recall(event.prompt, {
+    cwd: event.cwd || process.cwd(),
+    scope: 'project',
+    sessionId: event.sessionId || 'default',
+    seenKeys,
+    maxItems: 3,
+    maxTokens: 250,
+    targetHost: event.host || '',
+    hookEvent,
+    recordReceipt: true,
+    env,
+  });
+  if (res && res.text) {
+    contextParts.push(res.text);
+  }
+  if (state && res && Array.isArray(res.emittedKeys) && res.emittedKeys.length > 0) {
+    if (!Array.isArray(state.recalledMemoryKeys)) {
+      state.recalledMemoryKeys = [];
+    }
+    for (const k of res.emittedKeys) {
+      if (!state.recalledMemoryKeys.includes(k)) {
+        state.recalledMemoryKeys.push(k);
+      }
+    }
+    if (state.recalledMemoryKeys.length > 100) {
+      state.recalledMemoryKeys = state.recalledMemoryKeys.slice(-100);
+    }
+  }
+}
+
 /**
  * H07 + H02/H04: Match relevant skills and emit context watermark / auto-save status for UserPromptSubmit.
  */
@@ -534,6 +594,15 @@ function handleUserPromptSubmit(event, options = {}) {
     contextParts,
     warnings,
     detectCompaction: false,
+  });
+
+  runPromptMemoryRecall({
+    event,
+    state: options.state,
+    memory,
+    env,
+    contextParts,
+    hookEvent: 'UserPromptSubmit',
   });
 
   const skillHint = routeSkillsWithDedup(event, options.state, env);
@@ -573,6 +642,15 @@ function handlePreInvocation(event, options = {}) {
     contextParts,
     warnings,
     detectCompaction: true,
+  });
+
+  runPromptMemoryRecall({
+    event,
+    state,
+    memory,
+    env,
+    contextParts,
+    hookEvent: 'PreInvocation',
   });
 
   const skillHint = routeSkillsWithDedup(event, state, env);
@@ -934,8 +1012,9 @@ function handleStop(event, options = {}) {
   const cwd = event.cwd || process.cwd();
   const sessionId = event.sessionId || 'default';
 
+  let snap = null;
   if (isHookEnabled('H05', { profiles: ['minimal', 'standard', 'strict'], env })) {
-    const snap = memory.saveSessionSnapshot({
+    snap = memory.saveSessionSnapshot({
       cwd,
       sessionId,
       transcriptPath: event.transcriptPath || '',
@@ -947,6 +1026,32 @@ function handleStop(event, options = {}) {
     if (snap && snap.statusStaleWarning) {
       warnings.push(snap.statusStaleWarning);
     }
+  }
+
+  const modifiedFiles = (snap && snap.modifiedFiles) || (options.state && options.state.sessionEditedFiles) || [];
+  const recentMessages = (snap && snap.recentUserMessages) || [];
+
+  if (typeof memory.refreshActivityMap === 'function') {
+    memory.refreshActivityMap({
+      cwd,
+      host: event.host || '',
+      sessionId,
+      modifiedFiles,
+      recentMessages,
+      env,
+    });
+  }
+
+  if (typeof memory.recordCompletedSession === 'function') {
+    memory.recordCompletedSession({
+      cwd,
+      sessionId,
+      userMessages: recentMessages,
+      modifiedFiles,
+      toolCallCount: (options.state && options.state.toolCallCount) || 0,
+      host: event.host || '',
+      env,
+    });
   }
 
   if (isHookEnabled('H20', { profiles: ['standard', 'strict'], env })) {

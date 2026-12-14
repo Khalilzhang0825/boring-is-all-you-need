@@ -262,9 +262,22 @@ function hasRedactedSecretMarker(text) {
   return REDACTED_MARKER_RE.test(String(text || ''));
 }
 
+function redactAndTruncate(text, maxChars = 0, suffix = '...') {
+  const redacted = redactPotentialSecrets(String(text || ''));
+  if (!Number.isFinite(maxChars) || maxChars <= 0 || redacted.length <= maxChars) {
+    return redacted;
+  }
+  const tail = String(suffix || '');
+  if (maxChars <= tail.length) {
+    return redacted.slice(0, maxChars);
+  }
+  return `${redacted.slice(0, maxChars - tail.length)}${tail}`;
+}
+
 module.exports = {
   findPotentialSecrets,
   redactPotentialSecrets,
   redactSecretsInValue,
   hasRedactedSecretMarker,
+  redactAndTruncate,
 };

@@ -13,6 +13,8 @@ const {
 const { redactPotentialSecrets } = require('./secrets');
 const { listInstincts } = require('./instincts');
 const { vaultSearch, vaultRead } = require('./vault');
+const { buildMemorySummary, USER_MEMORY_MAX_CHARS } = require('./activity-map');
+const { wrapReadOnlyMemory, recordRecallReceipt } = require('./recall');
 
 const DEFAULT_SESSION_MAX_CHARS = 8000;
 const TRUNCATION_MARKER = '\n...[truncated]';
@@ -378,6 +380,7 @@ function saveSessionSnapshot({
   const lines = [
     `# Session Snapshot (${identity.projectName})`,
     '',
+    `- projectRoot: ${identity.projectRoot}`,
     `- sessionId: ${sessionId}`,
     `- trigger: ${trigger}`,
     `- timestamp: ${now.toISOString()}`,
@@ -403,7 +406,14 @@ function saveSessionSnapshot({
   pruneOldSnapshots(sessionsDir, 30);
 
   const statusStaleWarning = checkStatusStaleness(identity.projectRoot, modifiedFiles);
-  return { savedPath, historyPath, statusStaleWarning, projectHash: identity.projectHash };
+  return {
+    savedPath,
+    historyPath,
+    statusStaleWarning,
+    projectHash: identity.projectHash,
+    modifiedFiles,
+    recentUserMessages: safeMsgs,
+  };
 }
 
 function readLatestDocsHandoff(projectRoot) {
@@ -794,7 +804,7 @@ function loadSessionStartBundle({
   if (String(e.HARNESS_SESSION_START_CONTEXT || '').trim().toLowerCase() === 'off') {
     return {
       text: '',
-      sections: { statusDoc: '', handoffs: '', lastSession: '', instincts: [], projectMeta },
+      sections: { memorySummary: '', statusDoc: '', handoffs: '', lastSession: '', instincts: [], projectMeta },
       truncated: false,
     };
   }
@@ -831,19 +841,47 @@ function loadSessionStartBundle({
   }
   const lastSession = wrapPriorSession(rawLastSession);
 
+  const memorySummary = buildMemorySummary({
+    cwd,
+    targetHost,
+    maxChars: Math.min(USER_MEMORY_MAX_CHARS, Math.max(400, Math.floor(effectiveMaxChars * 0.5))),
+    env: e,
+  });
+  const memorySummaryText = memorySummary.text
+    ? wrapReadOnlyMemory(memorySummary.text, {
+        label: 'Memory Summary',
+        sourceIds: memorySummary.includedIds || [],
+      })
+    : '';
+
   const hasExtras = Array.isArray(extraSections) && extraSections.length > 0;
   const hasBanner = Boolean(String(banner || '').trim());
   const hasFooter = Boolean(String(footer || '').trim());
-  if (!statusDoc && !handoffs && !lastSession && instincts.length === 0 && !hasExtras && !hasBanner && !hasFooter) {
-    return { text: '', sections: { statusDoc, handoffs, lastSession, instincts, projectMeta }, truncated: false };
+  if (!memorySummaryText && !statusDoc && !handoffs && !lastSession && instincts.length === 0 && !hasExtras && !hasBanner && !hasFooter) {
+    return {
+      text: '',
+      sections: { memorySummary: memorySummaryText, statusDoc, handoffs, lastSession, instincts, projectMeta },
+      memorySummary,
+      truncated: false,
+    };
   }
 
-  const hasBodyContent = Boolean(statusDoc || handoffs || lastSession || instincts.length > 0 || hasExtras);
+  const hasBodyContent = Boolean(memorySummaryText || statusDoc || handoffs || lastSession || instincts.length > 0 || hasExtras);
   const header = hasBodyContent
     ? `[Harness Session Context | project=${identity.projectName} (${identity.projectHash}) | host=${targetHost}]`
     : '';
 
   const sections = [];
+  if (memorySummaryText) {
+    sections.push({
+      id: 'memorySummary',
+      heading: '## Memory Summary',
+      priority: 85,
+      renderOrder: 5,
+      content: memorySummaryText,
+      allowTruncate: true,
+    });
+  }
   if (handoffItems.length > 0) {
     sections.push({
       id: 'handoffs',
@@ -893,9 +931,39 @@ function loadSessionStartBundle({
     maxChars: effectiveMaxChars,
   });
 
+  if (
+    fitted.includedSections.includes('memorySummary')
+    && memorySummary.text
+    && (memorySummary.includedIds.length > 0 || memorySummary.activityMapCount > 0)
+  ) {
+    const emittedItems = (memorySummary.includedIds || []).map((id) => ({
+      id,
+      title: id,
+      scope: 'user',
+      kind: 'summary',
+      version: 1,
+      score: 1,
+    }));
+    recordRecallReceipt(
+      {
+        hookEvent: 'SessionStart',
+        sessionId: activeSessionId || 'session-start',
+        scope: 'user',
+        projectHash: identity.projectHash,
+        query: 'SessionStart:MemorySummary',
+        selected: emittedItems,
+        emitted: emittedItems,
+        omitted: [],
+        budget: { maxItems: emittedItems.length, maxTokens: 600, usedTokens: Math.ceil(memorySummary.charCount / 4) },
+      },
+      { cwd, projectHash: identity.projectHash, env: e }
+    );
+  }
+
   return {
     text: fitted.text,
-    sections: { statusDoc, handoffs, lastSession, instincts, projectMeta },
+    sections: { memorySummary: memorySummaryText, statusDoc, handoffs, lastSession, instincts, projectMeta },
+    memorySummary,
     truncated: fitted.truncated,
     charCount: fitted.charCount,
     maxChars: fitted.maxChars,
