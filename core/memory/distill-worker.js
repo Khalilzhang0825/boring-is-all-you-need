@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const {
@@ -99,6 +100,25 @@ function resolveWorkerConfig({ env = process.env, configOverride } = {}) {
     model: String(e.HARNESS_DISTILL_HTTP_MODEL || httpFile.model || fileConfig.model || DEFAULT_HTTP_MODEL).trim() || DEFAULT_HTTP_MODEL,
   };
 
+  let commandConfig = { template: '', executable: '', args: [] };
+  const rawEnvCommand = typeof e.HARNESS_DISTILL_COMMAND === 'string' ? e.HARNESS_DISTILL_COMMAND.trim() : '';
+  if (rawEnvCommand) {
+    commandConfig.template = rawEnvCommand;
+  } else if (typeof fileConfig.command === 'string' && fileConfig.command.trim()) {
+    commandConfig.template = fileConfig.command.trim();
+  } else if (Array.isArray(fileConfig.command) && fileConfig.command.length > 0) {
+    commandConfig.executable = String(fileConfig.command[0]);
+    commandConfig.args = fileConfig.command.slice(1).map(String);
+  } else if (fileConfig.command && typeof fileConfig.command === 'object') {
+    commandConfig = {
+      template: String(fileConfig.command.template || '').trim(),
+      executable: String(fileConfig.command.executable || '').trim(),
+      args: Array.isArray(fileConfig.command.args) ? fileConfig.command.args.map(String) : [],
+    };
+  } else if (typeof fileConfig.commandTemplate === 'string' && fileConfig.commandTemplate.trim()) {
+    commandConfig.template = fileConfig.commandTemplate.trim();
+  }
+
   const timeoutMs = parsePositiveInt(
     e.HARNESS_DISTILL_TIMEOUT_MS ?? fileConfig.timeoutMs,
     DEFAULT_TIMEOUT_MS,
@@ -128,6 +148,7 @@ function resolveWorkerConfig({ env = process.env, configOverride } = {}) {
     enabled,
     driver,
     http: httpConfig,
+    command: commandConfig,
     timeoutMs,
     cooldownMs,
     staleLockMs,
@@ -301,6 +322,238 @@ function sanitizeErrorSummary(rawMessage, apiKey = '') {
     msg = msg.split(apiKey).join('[REDACTED:api_key]');
   }
   return redactSecretsStrict(msg).text.replace(/\s+/g, ' ').trim().slice(0, 400);
+}
+
+/**
+ * Build child process env with mandatory non-overridable hook-off and anti-recursion markers.
+ */
+function buildAntiRecursionEnv(baseEnv = process.env) {
+  return {
+    ...(baseEnv || process.env),
+    HARNESS_HOOK_PROFILE: 'off',
+    HARNESS_DISTILL_WORKER: '0',
+    HARNESS_DISTILL_WORKER_ENABLED: '0',
+    HARNESS_DISTILL_WORKER_ACTIVE: '1',
+    HARNESS_DISABLE_DISTILL_WORKER: '1',
+  };
+}
+
+/**
+ * Tokenize a command template string supporting single/double quotes without shell evaluation.
+ */
+function tokenizeCommandTemplate(template) {
+  const tokens = [];
+  let current = '';
+  let quote = null;
+  let escaped = false;
+  const str = String(template || '').trim();
+
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = '';
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current.length > 0) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+function expandCommandPlaceholders(value, vars) {
+  return String(value || '')
+    .replace(/\{\{promptFile\}\}/g, vars.promptFile)
+    .replace(/\{\{inputFile\}\}/g, vars.promptFile)
+    .replace(/\{\{cwd\}\}/g, vars.cwd);
+}
+
+/**
+ * Headless CLI command driver with mandatory hook-off & anti-recursion env injection.
+ * Passes packaged distillation prompt both via `{{promptFile}}` temp file and child `stdin`.
+ */
+async function runCommandDriver(inputPackage, config, options = {}) {
+  const cwd = options.cwd || process.cwd();
+  const baseEnv = options.env || process.env;
+  const spawnImpl = options.spawnImpl || spawn;
+  const cmdCfg = config.command || {};
+
+  let executable = cmdCfg.executable || '';
+  let args = Array.isArray(cmdCfg.args) ? [...cmdCfg.args] : [];
+  if (!executable && cmdCfg.template) {
+    const tokens = tokenizeCommandTemplate(cmdCfg.template);
+    if (tokens.length > 0) {
+      executable = tokens[0];
+      args = tokens.slice(1);
+    }
+  }
+
+  if (!executable) {
+    return {
+      ok: false,
+      code: 'INVALID_CONFIG',
+      error: 'Command driver requires a command template (HARNESS_DISTILL_COMMAND or worker-config.json command)',
+    };
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-distill-cmd-'));
+  const promptFile = path.join(tmpDir, 'prompt.txt');
+  fs.writeFileSync(promptFile, String(inputPackage.promptText || ''), { encoding: 'utf8', mode: 0o600 });
+
+  const vars = { promptFile, cwd };
+  const resolvedExecutable = expandCommandPlaceholders(executable, vars);
+  const resolvedArgs = args.map((a) => expandCommandPlaceholders(a, vars));
+  const childEnv = buildAntiRecursionEnv(baseEnv);
+
+  const MAX_OUTPUT_BYTES = 1024 * 1024; // 1MB safety cap
+
+  try {
+    return await new Promise((resolve) => {
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      let timedOut = false;
+
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (killTimer) clearTimeout(killTimer);
+        resolve(result);
+      };
+
+      let child;
+      try {
+        child = spawnImpl(resolvedExecutable, resolvedArgs, {
+          cwd,
+          env: childEnv,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+      } catch (err) {
+        finish({
+          ok: false,
+          code: 'COMMAND_SPAWN_ERROR',
+          error: sanitizeErrorSummary(`Failed to spawn command driver: ${err && err.message ? err.message : String(err)}`),
+        });
+        return;
+      }
+
+      let killTimer = null;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill('SIGTERM');
+        } catch (_killErr) {
+          // ignore
+        }
+        killTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch (_killErr2) {
+            // ignore
+          }
+          finish({
+            ok: false,
+            code: 'COMMAND_TIMEOUT',
+            error: `Command driver timed out after ${config.timeoutMs}ms`,
+          });
+        }, 100);
+        if (killTimer.unref) killTimer.unref();
+      }, config.timeoutMs);
+      if (timer.unref) timer.unref();
+
+      if (child.stdout) {
+        child.stdout.setEncoding('utf8');
+        child.stdout.on('data', (chunk) => {
+          if (stdout.length < MAX_OUTPUT_BYTES) {
+            stdout += chunk.slice(0, MAX_OUTPUT_BYTES - stdout.length);
+          }
+        });
+      }
+
+      if (child.stderr) {
+        child.stderr.setEncoding('utf8');
+        child.stderr.on('data', (chunk) => {
+          if (stderr.length < 16384) {
+            stderr += chunk.slice(0, 16384 - stderr.length);
+          }
+        });
+      }
+
+      child.on('error', (err) => {
+        finish({
+          ok: false,
+          code: 'COMMAND_SPAWN_ERROR',
+          error: sanitizeErrorSummary(`Command driver process error: ${err && err.message ? err.message : String(err)}`),
+        });
+      });
+
+      child.on('close', (code, signal) => {
+        if (timedOut) {
+          finish({
+            ok: false,
+            code: 'COMMAND_TIMEOUT',
+            error: `Command driver timed out after ${config.timeoutMs}ms`,
+          });
+          return;
+        }
+        if (code !== 0) {
+          const detail = stderr.trim() || `exit code ${code}${signal ? ` (signal ${signal})` : ''}`;
+          finish({
+            ok: false,
+            code: 'COMMAND_EXIT_NONZERO',
+            exitCode: code,
+            error: sanitizeErrorSummary(`Command driver exited non-zero (${code}): ${detail}`),
+          });
+          return;
+        }
+        if (!stdout.trim()) {
+          finish({
+            ok: false,
+            code: 'COMMAND_EMPTY_OUTPUT',
+            error: 'Command driver returned empty stdout',
+          });
+          return;
+        }
+        finish({ ok: true, rawOutput: stdout });
+      });
+
+      if (child.stdin) {
+        child.stdin.on('error', () => {
+          // Ignore EPIPE if child closes stdin early
+        });
+        child.stdin.end(String(inputPackage.promptText || ''), 'utf8');
+      }
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -483,6 +736,8 @@ async function runDistillWorker({
     let driverResult;
     if (config.driver === 'http') {
       driverResult = await runHttpDriver(pkg, config, { fetchImpl });
+    } else if (config.driver === 'command') {
+      driverResult = await runCommandDriver(pkg, config, { cwd, env });
     } else {
       driverResult = {
         ok: false,
@@ -733,6 +988,9 @@ module.exports = {
   acquireWorkerLock,
   releaseWorkerLock,
   runHttpDriver,
+  runCommandDriver,
+  buildAntiRecursionEnv,
+  tokenizeCommandTemplate,
   runDistillWorker,
   spawnDistillWorkerIfNeeded,
   getDistillWorkerStatus,

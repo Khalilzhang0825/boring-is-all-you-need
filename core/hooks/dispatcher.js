@@ -103,7 +103,10 @@ function dispatchEvent(rawEvent, options = {}) {
   const env = options.env || process.env;
   const event = normalizeEvent(rawEvent);
 
-  if (resolveHookProfile(env) === 'off') {
+  if (
+    resolveHookProfile(env) === 'off' ||
+    String((env && env.HARNESS_DISTILL_WORKER_ACTIVE) || '').trim() === '1'
+  ) {
     return createAllowResult();
   }
 
