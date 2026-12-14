@@ -7,6 +7,7 @@ const {
   ensureDir,
   atomicWriteFile,
   tryParseJson,
+  parseFrontmatter,
 } = require('../memory/paths');
 const { redactPotentialSecrets } = require('../memory/secrets');
 const {
@@ -19,6 +20,9 @@ const { collectObservations, clusterObservations } = require('./cluster');
 const {
   getSnapshotsDir,
   getOverridesPath,
+  buildProposalDedupeKey,
+  validateProposalPayload,
+  loadEffectiveOverrides,
   readOverrides,
   writeOverrides,
   readTelemetry,
@@ -27,6 +31,7 @@ const {
   saveProposal,
   generateProposals,
   formatProposalDiff,
+  consumeNextSessionStartRsiNotice,
 } = require('./proposals');
 const { evaluateProposalGate } = require('./gate');
 
@@ -41,10 +46,49 @@ function observePattern({ cwd = process.cwd(), sessionId = 'cli', type = 'user-c
   return recordObservation({ cwd, sessionId, type, summary, detail, env });
 }
 
+function resolveTargetScopeMeta(proposal, cwd) {
+  const scope = proposal.scope === 'global' ? 'global' : 'project';
+  const targetProjectHash = scope === 'global'
+    ? null
+    : String(proposal.targetProjectHash || proposal.projectHash || resolveProjectIdentity(cwd).projectHash);
+  return { scope, targetProjectHash };
+}
+
+function sameOverrideSlot(existing, id, scope, targetProjectHash, proposalId) {
+  if (!existing || typeof existing !== 'object') return false;
+  if (proposalId && existing.proposalId === proposalId) return true;
+  if (!id || existing.id !== id) return false;
+  const exScope = existing.scope ? String(existing.scope) : 'global';
+  const exHash = existing.targetProjectHash ? String(existing.targetProjectHash) : null;
+  if (scope === 'global') {
+    return exScope === 'global';
+  }
+  return exScope === 'project' && exHash === targetProjectHash;
+}
+
 function captureSnapshot(proposal, { cwd, env }) {
   const modifiesOverrides = proposal.kind === 'guard-tuning' || proposal.kind === 'skill-route';
   const overridesPath = modifiesOverrides ? getOverridesPath(env) : null;
   const overridesExisted = Boolean(overridesPath && fs.existsSync(overridesPath));
+  const { scope, targetProjectHash } = resolveTargetScopeMeta(proposal, cwd);
+
+  let replacedGuardRules = [];
+  let replacedSkillSynonyms = [];
+  if (modifiesOverrides && overridesExisted) {
+    const live = readOverrides(env);
+    if (proposal.kind === 'guard-tuning' && proposal.payload && proposal.payload.rule) {
+      const ruleId = proposal.payload.rule.id;
+      replacedGuardRules = live.guardRules
+        .filter((r) => sameOverrideSlot(r, ruleId, scope, targetProjectHash, proposal.id))
+        .map((r) => JSON.parse(JSON.stringify(r)));
+    }
+    if (proposal.kind === 'skill-route' && proposal.payload && proposal.payload.synonym) {
+      const synId = proposal.payload.synonym.id || '';
+      replacedSkillSynonyms = live.skillSynonyms
+        .filter((s) => sameOverrideSlot(s, synId, scope, targetProjectHash, proposal.id))
+        .map((s) => JSON.parse(JSON.stringify(s)));
+    }
+  }
 
   let instinctPath = null;
   let instinctExisted = false;
@@ -54,7 +98,7 @@ function captureSnapshot(proposal, { cwd, env }) {
     const identity = resolveProjectIdentity(cwd);
     const targetDir = inst.scope === 'global'
       ? getGlobalInstinctsDir(env)
-      : getProjectInstinctsDir(proposal.projectHash || identity.projectHash, env);
+      : getProjectInstinctsDir(targetProjectHash || identity.projectHash, env);
     instinctPath = path.join(targetDir, `${inst.id}.md`);
     instinctExisted = fs.existsSync(instinctPath);
     instinctRaw = instinctExisted ? fs.readFileSync(instinctPath, 'utf8') : null;
@@ -66,10 +110,14 @@ function captureSnapshot(proposal, { cwd, env }) {
   const snapshot = {
     proposalId: proposal.id,
     kind: proposal.kind,
+    scope,
+    targetProjectHash,
     capturedAt: new Date().toISOString(),
     modifiesOverrides,
     overridesPath,
     overridesExisted,
+    replacedGuardRules,
+    replacedSkillSynonyms,
     instinctPath,
     instinctExisted,
     instinctRaw,
@@ -78,8 +126,98 @@ function captureSnapshot(proposal, { cwd, env }) {
   return { snapPath, snapshot };
 }
 
+function restoreFromSnapshotObject(snap, proposalId, env) {
+  const restored = [];
+  if (snap.modifiesOverrides && snap.overridesPath && fs.existsSync(snap.overridesPath)) {
+    const live = readOverrides(env);
+    let nextGuardRules = live.guardRules.filter((r) => r && r.proposalId !== proposalId);
+    let nextSkillSynonyms = live.skillSynonyms.filter((s) => s && s.proposalId !== proposalId);
+
+    if (Array.isArray(snap.replacedGuardRules) && snap.replacedGuardRules.length > 0) {
+      for (const prev of snap.replacedGuardRules) {
+        const exists = nextGuardRules.some(
+          (r) => r.id === prev.id && (r.targetProjectHash || null) === (prev.targetProjectHash || null) && (r.scope || '') === (prev.scope || '')
+        );
+        if (!exists) {
+          nextGuardRules.push(prev);
+        }
+      }
+    }
+
+    if (Array.isArray(snap.replacedSkillSynonyms) && snap.replacedSkillSynonyms.length > 0) {
+      for (const prev of snap.replacedSkillSynonyms) {
+        const exists = nextSkillSynonyms.some(
+          (s) => (s.id || '') === (prev.id || '') && (s.targetProjectHash || null) === (prev.targetProjectHash || null) && (s.scope || '') === (prev.scope || '')
+        );
+        if (!exists) {
+          nextSkillSynonyms.push(prev);
+        }
+      }
+    }
+
+    if (nextGuardRules.length === 0 && nextSkillSynonyms.length === 0 && !snap.overridesExisted) {
+      fs.unlinkSync(snap.overridesPath);
+      restored.push(`removed:${snap.overridesPath}`);
+    } else {
+      writeOverrides({ guardRules: nextGuardRules, skillSynonyms: nextSkillSynonyms }, env);
+      restored.push(snap.overridesPath);
+    }
+  }
+
+  if (snap.instinctPath) {
+    if (snap.instinctExisted && typeof snap.instinctRaw === 'string') {
+      atomicWriteFile(snap.instinctPath, snap.instinctRaw);
+      restored.push(snap.instinctPath);
+    } else if (fs.existsSync(snap.instinctPath)) {
+      fs.unlinkSync(snap.instinctPath);
+      restored.push(`removed:${snap.instinctPath}`);
+    }
+  }
+
+  return restored;
+}
+
+function verifyPromotedTarget(proposal, appliedTarget, { env }) {
+  if (!appliedTarget || !fs.existsSync(appliedTarget)) {
+    return { ok: false, reason: `Promoted target file missing after write: ${appliedTarget || '(empty)'}` };
+  }
+
+  if (proposal.kind === 'instinct') {
+    const raw = fs.readFileSync(appliedTarget, 'utf8');
+    const parsed = parseFrontmatter(raw);
+    const expected = proposal.payload.instinct;
+    if (!parsed.hasFrontmatter || parsed.data.id !== expected.id || !parsed.body.includes(expected.action)) {
+      return { ok: false, reason: `Read-back verification failed for instinct ${expected.id}` };
+    }
+    return { ok: true };
+  }
+
+  if (proposal.kind === 'guard-tuning') {
+    const live = readOverrides(env);
+    const expected = proposal.payload.rule;
+    const found = live.guardRules.find(
+      (r) => r && r.proposalId === proposal.id && r.id === expected.id && r.pattern === expected.pattern
+    );
+    if (!found) {
+      return { ok: false, reason: `Read-back verification failed for guard rule ${expected.id}` };
+    }
+    return { ok: true };
+  }
+
+  if (proposal.kind === 'skill-route') {
+    const live = readOverrides(env);
+    const found = live.skillSynonyms.find((s) => s && s.proposalId === proposal.id);
+    if (!found || !Array.isArray(found.patterns) || !Array.isArray(found.tokens)) {
+      return { ok: false, reason: `Read-back verification failed for skill-route ${proposal.id}` };
+    }
+    return { ok: true };
+  }
+
+  return { ok: false, reason: `Unsupported proposal kind "${proposal.kind}" during read-back verification` };
+}
+
 /**
- * Explicitly promote a candidate proposal after passing deterministic Eval-Gate.
+ * Explicitly promote a candidate proposal after passing deterministic Eval-Gate and read-back verification.
  * Blocked proposals are never applied and return `{ promoted: false, blocked: true, gate }`.
  */
 function promoteProposal(id, { cwd = process.cwd(), repoRoot, env = process.env } = {}) {
@@ -105,40 +243,88 @@ function promoteProposal(id, { cwd = process.cwd(), repoRoot, env = process.env 
     return { promoted: false, blocked: true, gate, proposal: updated };
   }
 
-  const { snapPath } = captureSnapshot(proposal, { cwd, env });
+  const payloadValid = validateProposalPayload(proposal);
+  if (!payloadValid.ok) {
+    return { promoted: false, blocked: true, gate, error: payloadValid.reason, proposal };
+  }
+
+  const { scope, targetProjectHash } = resolveTargetScopeMeta(proposal, cwd);
+  const { snapPath, snapshot } = captureSnapshot(proposal, { cwd, env });
   let appliedTarget = '';
 
-  if (proposal.kind === 'instinct' && proposal.payload && proposal.payload.instinct) {
-    const inst = proposal.payload.instinct;
-    const evidenceText = (proposal.evidence || [])
-      .map((e) => redactPotentialSecrets(`- [${e.timestamp || 'n/a'}] (${e.sessionId}) ${e.summary}`))
-      .join('\n');
-    const saved = upsertInstinct(
-      {
-        ...inst,
-        confidence: Math.max(0.75, Number(inst.confidence) || 0.75),
-        evidence: evidenceText,
-      },
-      { cwd, projectHash: proposal.projectHash || '', env }
-    );
-    appliedTarget = saved.filePath;
-  } else if (proposal.kind === 'guard-tuning' && proposal.payload && proposal.payload.rule) {
-    const overrides = readOverrides(env);
-    const rule = proposal.payload.rule;
-    overrides.guardRules = overrides.guardRules.filter((r) => r.id !== rule.id);
-    overrides.guardRules.push({ ...rule, proposalId: proposal.id, promotedAt: now });
-    appliedTarget = writeOverrides(overrides, env);
-  } else if (proposal.kind === 'skill-route' && proposal.payload && proposal.payload.synonym) {
-    const overrides = readOverrides(env);
-    const syn = proposal.payload.synonym;
-    overrides.skillSynonyms = overrides.skillSynonyms.filter((s) => s.proposalId !== proposal.id);
-    overrides.skillSynonyms.push({ ...syn, proposalId: proposal.id, promotedAt: now });
-    appliedTarget = writeOverrides(overrides, env);
+  try {
+    if (proposal.kind === 'instinct') {
+      const inst = proposal.payload.instinct;
+      const evidenceText = (proposal.evidence || [])
+        .map((e) => redactPotentialSecrets(`- [${e.timestamp || 'n/a'}] (${e.sessionId}) ${e.summary}`))
+        .join('\n');
+      const saved = upsertInstinct(
+        {
+          ...inst,
+          scope: inst.scope === 'global' || scope === 'global' ? 'global' : 'project',
+          confidence: Math.max(0.75, Number(inst.confidence) || 0.75),
+          evidence: evidenceText,
+        },
+        { cwd, projectHash: targetProjectHash || proposal.projectHash || '', env }
+      );
+      appliedTarget = saved.filePath;
+    } else if (proposal.kind === 'guard-tuning') {
+      const overrides = readOverrides(env);
+      const rule = proposal.payload.rule;
+      overrides.guardRules = overrides.guardRules.filter(
+        (r) => !sameOverrideSlot(r, rule.id, scope, targetProjectHash, proposal.id)
+      );
+      overrides.guardRules.push({
+        ...rule,
+        scope,
+        targetProjectHash,
+        proposalId: proposal.id,
+        promotedAt: now,
+      });
+      appliedTarget = writeOverrides(overrides, env);
+    } else if (proposal.kind === 'skill-route') {
+      const overrides = readOverrides(env);
+      const syn = proposal.payload.synonym;
+      overrides.skillSynonyms = overrides.skillSynonyms.filter(
+        (s) => !sameOverrideSlot(s, syn.id || '', scope, targetProjectHash, proposal.id)
+      );
+      overrides.skillSynonyms.push({
+        ...syn,
+        scope,
+        targetProjectHash,
+        proposalId: proposal.id,
+        promotedAt: now,
+      });
+      appliedTarget = writeOverrides(overrides, env);
+    }
+
+    const verified = verifyPromotedTarget(proposal, appliedTarget, { env });
+    if (!verified.ok) {
+      restoreFromSnapshotObject(snapshot, proposal.id, env);
+      return {
+        promoted: false,
+        blocked: true,
+        gate,
+        error: verified.reason,
+        proposal,
+      };
+    }
+  } catch (err) {
+    restoreFromSnapshotObject(snapshot, proposal.id, env);
+    return {
+      promoted: false,
+      blocked: true,
+      gate,
+      error: `Promotion write failed and rolled back: ${err && err.message ? err.message : String(err)}`,
+      proposal,
+    };
   }
 
   const promotedProposal = saveProposal(
     {
       ...proposal,
+      scope,
+      targetProjectHash: targetProjectHash || 'global',
       status: 'promoted',
       promotedAt: now,
       snapshotPath: snapPath,
@@ -184,7 +370,7 @@ function rejectProposal(id, { reason = 'Rejected by user', env = process.env } =
 }
 
 /**
- * Roll back a previously promoted proposal surgically without clobbering unrelated promoted overrides.
+ * Roll back a previously promoted proposal losslessly, restoring any pre-replacement override entries.
  */
 function rollbackProposal(id, { env = process.env } = {}) {
   const proposal = getProposal(id, { env });
@@ -200,30 +386,7 @@ function rollbackProposal(id, { env = process.env } = {}) {
     throw new Error(`Malformed snapshot file ${snapPath}: ${parsed.error}`);
   }
   const snap = parsed.value;
-  const restored = [];
-
-  if (snap.modifiesOverrides && snap.overridesPath && fs.existsSync(snap.overridesPath)) {
-    const live = readOverrides(env);
-    const nextGuardRules = live.guardRules.filter((r) => r && r.proposalId !== proposal.id);
-    const nextSkillSynonyms = live.skillSynonyms.filter((s) => s && s.proposalId !== proposal.id);
-    if (nextGuardRules.length === 0 && nextSkillSynonyms.length === 0 && !snap.overridesExisted) {
-      fs.unlinkSync(snap.overridesPath);
-      restored.push(`removed:${snap.overridesPath}`);
-    } else {
-      writeOverrides({ guardRules: nextGuardRules, skillSynonyms: nextSkillSynonyms }, env);
-      restored.push(snap.overridesPath);
-    }
-  }
-
-  if (snap.instinctPath) {
-    if (snap.instinctExisted && typeof snap.instinctRaw === 'string') {
-      atomicWriteFile(snap.instinctPath, snap.instinctRaw);
-      restored.push(snap.instinctPath);
-    } else if (fs.existsSync(snap.instinctPath)) {
-      fs.unlinkSync(snap.instinctPath);
-      restored.push(`removed:${snap.instinctPath}`);
-    }
-  }
+  const restored = restoreFromSnapshotObject(snap, proposal.id, env);
 
   const now = new Date().toISOString();
   const updated = saveProposal(
@@ -237,6 +400,50 @@ function rollbackProposal(id, { env = process.env } = {}) {
   );
 
   return { rolledBack: true, restored, proposal: updated };
+}
+
+/**
+ * Unified review workflow: show diff + live Eval-Gate verification, and optionally approve or reject.
+ */
+function reviewProposal(
+  id = '',
+  { cwd = process.cwd(), repoRoot, action = 'inspect', reason = 'Rejected during review', env = process.env } = {}
+) {
+  let proposal = id ? getProposal(id, { env }) : null;
+  if (!id) {
+    const identity = resolveProjectIdentity(cwd);
+    const pending = listProposals({ status: 'pending', env });
+    proposal =
+      pending.find((p) => p.targetProjectHash === identity.projectHash || p.projectHash === identity.projectHash) ||
+      pending[0] ||
+      null;
+    if (!proposal) {
+      return { ok: true, pending: 0, proposal: null, diff: '', gate: null, action, result: null };
+    }
+  }
+  if (!proposal) {
+    throw new Error(`Proposal not found: ${id}`);
+  }
+
+  const diff = formatProposalDiff(proposal, { env });
+  const gate = evaluateProposalGate(proposal, { cwd, repoRoot, env, persistTelemetry: true });
+
+  let result = null;
+  if (action === 'approve' || action === 'promote') {
+    result = promoteProposal(proposal.id, { cwd, repoRoot, env });
+  } else if (action === 'reject') {
+    result = rejectProposal(proposal.id, { reason, env });
+  }
+
+  return {
+    ok: action === 'approve' || action === 'promote' ? Boolean(result && result.promoted) : true,
+    pending: listProposals({ status: 'pending', env }).length,
+    proposal: (result && result.proposal) || proposal,
+    diff,
+    gate,
+    action,
+    result,
+  };
 }
 
 /**
@@ -286,11 +493,17 @@ module.exports = {
   generateProposals,
   listProposals,
   getProposal,
+  saveProposal,
+  buildProposalDedupeKey,
+  validateProposalPayload,
+  loadEffectiveOverrides,
   formatProposalDiff,
+  consumeNextSessionStartRsiNotice,
   evaluateProposalGate,
   promoteProposal,
   rejectProposal,
   rollbackProposal,
+  reviewProposal,
   readOverrides,
   writeOverrides,
   getEvolveSummary,

@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const { resolveHookProfile, isHookEnabled } = require('./lib/flags');
 const {
   createDefaultState,
@@ -23,6 +24,7 @@ function normalizeEvent(rawEvent) {
   const rawPayload = evt.rawPayload && typeof evt.rawPayload === 'object' ? evt.rawPayload : {};
   const source = evt.source || evt.session_source || rawPayload.source || rawPayload.session_source || '';
   const modelName = evt.modelName || evt.model || rawPayload.modelName || rawPayload.model || '';
+  const attemptId = evt.attemptId || evt.toolCallId || rawPayload.tool_use_id || rawPayload.toolCallId || rawPayload.attemptId || '';
 
   return {
     host: evt.host || 'claude',
@@ -32,10 +34,12 @@ function normalizeEvent(rawEvent) {
     transcriptPath: evt.transcriptPath || '',
     source: typeof source === 'string' ? source : '',
     modelName: typeof modelName === 'string' ? modelName : '',
+    attemptId: typeof attemptId === 'string' ? attemptId : '',
     prompt: typeof evt.prompt === 'string' ? evt.prompt : '',
     toolName: typeof evt.toolName === 'string' ? evt.toolName : '',
     toolInput: evt.toolInput && typeof evt.toolInput === 'object' ? evt.toolInput : {},
     toolError: evt.toolError,
+    exitCode: Number.isFinite(Number(evt.exitCode)) ? Number(evt.exitCode) : undefined,
     stopIteration: evt.stopIteration,
     rawPayload: evt.rawPayload,
   };
@@ -155,6 +159,15 @@ function dispatchEvent(rawEvent, options = {}) {
 
     case 'PreToolUse': {
       state.toolCallCount = (state.toolCallCount || 0) + 1;
+      const attemptId = event.attemptId || `att-${crypto.randomBytes(6).toString('hex')}`;
+      event.attemptId = attemptId;
+      state.lastToolAttempt = {
+        attemptId,
+        toolName: event.toolName || '',
+        filePath: String((event.toolInput && (event.toolInput.filePath || event.toolInput.file_path || event.toolInput.path)) || ''),
+        command: String((event.toolInput && (event.toolInput.command || event.toolInput.cmd)) || '').slice(0, 200),
+        startedAt: new Date().toISOString(),
+      };
       const guardsApi = getGuardsApi(options);
       if (guardsApi && typeof guardsApi.runPreToolGuards === 'function') {
         const guardRes = guardsApi.runPreToolGuards(event, { state, env, isHookEnabled });
@@ -177,6 +190,9 @@ function dispatchEvent(rawEvent, options = {}) {
     }
 
     case 'PostToolUse': {
+      if (!event.attemptId && state.lastToolAttempt && state.lastToolAttempt.toolName === (event.toolName || '')) {
+        event.attemptId = state.lastToolAttempt.attemptId;
+      }
       const guardsApi = getGuardsApi(options);
       let guardRes = null;
       if (guardsApi && typeof guardsApi.runPostToolGuards === 'function') {
