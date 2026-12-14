@@ -1458,7 +1458,7 @@ test('ReplyStatus surfacing for watermarks/auto-save & H22 CLI-only desktop noti
     fs.rmSync(fakeHome, { recursive: true, force: true });
   });
 
-  // 1. UserPromptSubmit (Claude/Codex) checks H02 watermark & emits single [ReplyStatus] directive
+  // 1. Default standard profile suppresses forced [ReplyStatus] footer while keeping watermark signal
   let mockUsage = { inputTokens: 260000, contextTokens: 260000, windowTokens: 1000000, compactionCount: 0 };
   const memory = createStubMemory({
     dataDir,
@@ -1467,9 +1467,25 @@ test('ReplyStatus surfacing for watermarks/auto-save & H22 CLI-only desktop noti
   });
   const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
 
+  const defaultPromptRes = dispatchEvent(
+    { host: 'claude', eventName: 'UserPromptSubmit', sessionId: 'rs-default', cwd: dataDir, transcriptPath: '/tmp/c.jsonl', prompt: 'hello' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(defaultPromptRes.additionalContext, /\[SuggestCompact\]/);
+  assert.doesNotMatch(defaultPromptRes.additionalContext, /\[ReplyStatus/, 'Default standard profile must not force [ReplyStatus]');
+
+  const defaultCompactRes = dispatchEvent(
+    { host: 'codex', eventName: 'PostCompact', sessionId: 'rs-default', cwd: dataDir },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(defaultCompactRes.additionalContext, /\[Harness Post-Compaction Recovery\]/);
+  assert.doesNotMatch(defaultCompactRes.additionalContext, /\[ReplyStatus/);
+
+  // Explicit opt-in HARNESS_REPLY_STATUS=1 restores [ReplyStatus] directive on watermarks/auto-save
+  const optInEnv = { ...env, HARNESS_REPLY_STATUS: '1' };
   const promptRes = dispatchEvent(
     { host: 'claude', eventName: 'UserPromptSubmit', sessionId: 'rs-1', cwd: dataDir, transcriptPath: '/tmp/c.jsonl', prompt: 'hello' },
-    { env, memory, resolveDataDir: memory.resolveDataDir }
+    { env: optInEnv, memory, resolveDataDir: memory.resolveDataDir }
   );
   assert.match(promptRes.additionalContext, /\[SuggestCompact\]/);
   assert.match(promptRes.additionalContext, /\[ReplyStatus.*?\]: > 📎 上下文水位 26% \(260k\/1000k\)/);
@@ -1477,15 +1493,22 @@ test('ReplyStatus surfacing for watermarks/auto-save & H22 CLI-only desktop noti
   // Same bucket on consecutive UserPromptSubmit does not repeat
   const promptRepeat = dispatchEvent(
     { host: 'claude', eventName: 'UserPromptSubmit', sessionId: 'rs-1', cwd: dataDir, transcriptPath: '/tmp/c.jsonl', prompt: 'hello 2' },
-    { env, memory, resolveDataDir: memory.resolveDataDir }
+    { env: optInEnv, memory, resolveDataDir: memory.resolveDataDir }
   );
   assert.equal(promptRepeat.additionalContext, '');
 
-  // Crossing <= 25% remaining triggers AutoPreCompact with a single [ReplyStatus] (no duplicate [ReplyStatus] from H02)
+  // Crossing <= 25% remaining triggers AutoPreCompact with a single [ReplyStatus] when opted in (and 0 by default)
   mockUsage = { inputTokens: 800000, contextTokens: 800000, windowTokens: 1000000, compactionCount: 0 };
+  const autoDefault = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 'rs-2-off', cwd: dataDir, transcriptPath: '/tmp/ag.jsonl', prompt: 'continue' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(autoDefault.additionalContext, /\[AutoPreCompact\]/);
+  assert.doesNotMatch(autoDefault.additionalContext, /\[ReplyStatus/);
+
   const autoRes = dispatchEvent(
     { host: 'antigravity', eventName: 'PreInvocation', sessionId: 'rs-2', cwd: dataDir, transcriptPath: '/tmp/ag.jsonl', prompt: 'continue' },
-    { env, memory, resolveDataDir: memory.resolveDataDir }
+    { env: optInEnv, memory, resolveDataDir: memory.resolveDataDir }
   );
   assert.match(autoRes.additionalContext, /\[AutoPreCompact\]/);
   assert.match(autoRes.additionalContext, /已自动保存压缩前快照/);
@@ -1588,4 +1611,89 @@ test('Ticket #15: SessionStart and PostCompact enforce unified final output budg
   if (tightCompact.additionalContext.includes('--- BEGIN PRIOR-SESSION SUMMARY ---')) {
     assert.ok(tightCompact.additionalContext.includes('--- END PRIOR-SESSION SUMMARY ---'));
   }
+});
+
+test('Ticket #16: failed edits stay out of Stop batch list, skill hints cap at 1 & dedup across UserPromptSubmit and PreInvocation', (t) => {
+  const dataDir = makeTempDir('harness-t16-data-');
+  const projectDir = makeTempDir('harness-t16-proj-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  const env = baseEnv(dataDir, {
+    HARNESS_SKILL_VAULT_INDEX: 'off',
+    HARNESS_GLOBAL_SKILLS_DIR: 'off',
+    HARNESS_CLAUDE_SKILLS_DIR: 'off',
+  });
+
+  // 1. Failed Edit (toolError) and blocked Edit MUST NOT enter editedFiles or sessionEditedFiles
+  const brokenFile = path.join(projectDir, 'broken.js');
+  fs.writeFileSync(brokenFile, 'try { run(); } catch (e) {}\n', 'utf8');
+
+  // Blocked by H08 GateGuard on PreToolUse -> not tracked
+  const blockedPre = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 't16-edit', cwd: projectDir, toolName: 'Edit', toolInput: { filePath: brokenFile } },
+    { env }
+  );
+  assert.equal(blockedPre.decision, 'block');
+  assert.deepEqual(loadState('t16-edit', { env }).editedFiles, []);
+
+  // Failed PostToolUse (toolError set) -> MUST NOT enter editedFiles or sessionEditedFiles
+  dispatchEvent(
+    {
+      host: 'claude',
+      eventName: 'PostToolUse',
+      sessionId: 't16-edit',
+      cwd: projectDir,
+      toolName: 'Edit',
+      toolInput: { filePath: brokenFile, oldString: 'nope', newString: 'fixed' },
+      toolError: 'Target string not found in file',
+    },
+    { env }
+  );
+  const stAfterFail = loadState('t16-edit', { env });
+  assert.deepEqual(stAfterFail.editedFiles, [], 'Failed edit must not enter state.editedFiles');
+  assert.deepEqual(stAfterFail.sessionEditedFiles, [], 'Failed edit must not enter state.sessionEditedFiles');
+
+  // Stop runs cleanly without scanning the failed edit file
+  const stopRes = dispatchEvent(
+    { host: 'claude', eventName: 'Stop', sessionId: 't16-edit', cwd: projectDir, stopIteration: 1 },
+    { env }
+  );
+  assert.equal(stopRes.decision, 'allow', 'Stop must not inspect files whose edit failed');
+
+  // 2. Skill routing caps at 1 high-confidence match by default and deduplicates across UserPromptSubmit <-> PreInvocation
+  const skillsDir = path.join(projectDir, '.agents', 'skills');
+  for (const [name, keywords] of [
+    ['playwright-e2e', 'playwright, browser, e2e, screenshot'],
+    ['browser-inspect', 'browser, screenshot, dom, web'],
+    ['web-testing', 'browser, testing, e2e, web'],
+  ]) {
+    fs.mkdirSync(path.join(skillsDir, name), { recursive: true });
+    fs.writeFileSync(
+      path.join(skillsDir, name, 'SKILL.md'),
+      `---\nname: ${name}\nkeywords: [${keywords}]\ntags: [browser, testing]\n---\n`,
+      'utf8'
+    );
+  }
+
+  const routed = routeSkills('run playwright browser e2e screenshot check', { cwd: projectDir, env });
+  assert.equal(routed.matches.length, 1, 'Default skill-router must cap at 1 high-confidence match');
+  assert.equal(routed.matches[0].name, 'playwright-e2e');
+
+  // UserPromptSubmit emits hint once, then PreInvocation with same prompt is deduplicated
+  const memory = createStubMemory({ dataDir });
+  const ups = dispatchEvent(
+    { host: 'claude', eventName: 'UserPromptSubmit', sessionId: 't16-route', cwd: projectDir, prompt: 'run playwright browser e2e screenshot check' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(ups.additionalContext, /\[SkillHint\].*playwright-e2e/);
+  assert.doesNotMatch(ups.additionalContext, /browser-inspect/);
+
+  const preInvSame = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 't16-route', cwd: projectDir, prompt: '  run playwright   browser e2e screenshot check \n' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.equal(preInvSame.additionalContext, '', 'PreInvocation must deduplicate same prompt already routed by UserPromptSubmit');
 });

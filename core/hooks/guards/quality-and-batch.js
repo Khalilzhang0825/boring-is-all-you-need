@@ -226,6 +226,11 @@ function tryExecQuiet(cmd, args, cwd, timeoutMs) {
   }
 }
 
+function isAutoFormatEnabled(env = process.env) {
+  const raw = String((env && env.HARNESS_AUTO_FORMAT) || '').trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'on' || raw === 'write';
+}
+
 function runProjectFormatter(filePath) {
   const ext = path.extname(filePath).toLowerCase();
   const dir = path.dirname(filePath);
@@ -325,8 +330,10 @@ function runStopGuards(event = {}, options = {}) {
   const warnRuleIds = [];
 
   if (isGuardEnabled('H13', 'stop:format-typecheck', { ...options, env })) {
-    for (const file of editedFiles) {
-      runProjectFormatter(file);
+    if (isAutoFormatEnabled(env)) {
+      for (const file of editedFiles) {
+        runProjectFormatter(file);
+      }
     }
     const tsFiles = editedFiles.filter((f) => TS_EXTS.has(path.extname(f).toLowerCase()));
     if (tsFiles.length > 0) {

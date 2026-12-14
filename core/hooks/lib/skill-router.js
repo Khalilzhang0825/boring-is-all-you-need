@@ -497,11 +497,14 @@ function formatSkillHint(matches) {
 }
 
 /**
- * Rank and return up to 3 relevant skills for a prompt (<50ms).
+ * Rank and return up to 1 high-confidence relevant skill by default (<50ms).
  */
 function routeSkills(prompt, options = {}) {
-  const maxResults = Number.isFinite(options.maxResults) ? options.maxResults : 3;
-  const minScore = Number.isFinite(options.minScore) ? options.minScore : 4;
+  const env = options.env || process.env;
+  const envMax = Number(env && env.HARNESS_SKILL_HINT_MAX);
+  const defaultMax = Number.isFinite(envMax) && envMax > 0 ? Math.floor(envMax) : 1;
+  const maxResults = Number.isFinite(options.maxResults) ? options.maxResults : defaultMax;
+  const minScore = Number.isFinite(options.minScore) ? options.minScore : 6;
   const trimmed = String(prompt || '').trim();
   if (!trimmed) {
     return { matches: [], formatted: '' };

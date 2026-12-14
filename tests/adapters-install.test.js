@@ -1038,7 +1038,7 @@ test('harness hud reports hosts, runtime telemetry, memory, observations, and ho
   assert.equal(hud.memory.latestSnapshot.sessionId, 'sess-active');
 
   assert.equal(hud.inventory.totalHooksCount, 17);
-  assert.equal(hud.inventory.activeHooksCount, 17);
+  assert.equal(hud.inventory.activeHooksCount, 16);
   assert.equal(hud.inventory.guardRulesCount, 4);
 
   // 4. Query human-readable hud + minimal profile check

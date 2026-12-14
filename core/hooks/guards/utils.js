@@ -10,7 +10,7 @@ const HOOK_DEFAULT_PROFILES = {
   H09: ['minimal', 'standard', 'strict'],
   H10: ['minimal', 'standard', 'strict'],
   H11: ['minimal', 'standard', 'strict'],
-  H12: ['standard', 'strict'],
+  H12: ['strict'],
   H13: ['standard', 'strict'],
   H14: ['standard', 'strict'],
   H15: ['standard', 'strict'],
