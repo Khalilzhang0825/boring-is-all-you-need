@@ -35,7 +35,7 @@ Commands:
   evolve <observe|propose|list|diff|eval|promote|reject|rollback> [options]
   skills dedupe [--home <dir>] [--apply] [--force] [--json]
   git-pre-commit
-  memory <init|remember|forget|ignore|save|search|read|handoff|ack|doctor|instincts|promote|prune> [options]
+  memory <init|remember|forget|ignore|rollback|snapshots|promotions|save|search|read|handoff|ack|doctor|instincts|promote|prune> [options]
 
 Global Options:
   --home <dir>       Override target home & default HARNESS_DATA_DIR (sandbox safe)
@@ -147,7 +147,7 @@ function handleMemoryCommand(positionals, opts, env) {
     if (!body) {
       throw new Error('memory remember requires <text> or --body <text>');
     }
-    const rawScope = typeof opts.scope === 'string' ? opts.scope : 'project';
+    const rawScope = typeof opts.scope === 'string' ? opts.scope : 'auto';
     const scope = rawScope === 'global' ? 'user' : rawScope;
     const tags = typeof opts.tags === 'string'
       ? opts.tags.split(',').map((t) => t.trim()).filter(Boolean)
@@ -227,6 +227,53 @@ function handleMemoryCommand(positionals, opts, env) {
       console.log(JSON.stringify(res, null, 2));
     } else {
       console.log(`Marked Private Workspace (local config only): ${res.workspace.projectName} (${res.workspace.projectHash})`);
+    }
+    return;
+  }
+
+  if (sub === 'rollback') {
+    const snapshotId = positionals[1] || 'latest';
+    const rawScope = typeof opts.scope === 'string' ? opts.scope : 'user';
+    const scope = rawScope === 'global' ? 'user' : rawScope;
+    const res = memory.rollbackMemorySnapshot(snapshotId, { scope, cwd, env });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    if (!res.ok) {
+      throw new Error(res.error || `Failed to rollback memory snapshot "${snapshotId}"`);
+    }
+    console.log(`Rolled back ${res.scope} memory to snapshot ${res.snapshotId} (restored=${res.restoredFiles.length}, removed=${res.removedFiles.length})`);
+    return;
+  }
+
+  if (sub === 'snapshots') {
+    const rawScope = typeof opts.scope === 'string' ? opts.scope : 'user';
+    const scope = rawScope === 'global' ? 'user' : rawScope;
+    const list = memory.listMemorySnapshots({ scope, cwd, env });
+    if (opts.json) {
+      console.log(JSON.stringify(list, null, 2));
+    } else if (list.length === 0) {
+      console.log(`No memory snapshots found for scope "${scope}".`);
+    } else {
+      for (const s of list) {
+        console.log(`- ${s.snapshotId} [${s.scope}] files=${s.fileCount} reason=${s.reason || 'n/a'} at=${s.createdAt}`);
+      }
+    }
+    return;
+  }
+
+  if (sub === 'promotions') {
+    const list = memory.detectPromotionCandidates({ env });
+    if (opts.json) {
+      console.log(JSON.stringify(list, null, 2));
+    } else if (list.length === 0) {
+      console.log('No cross-project promotion candidates found.');
+    } else {
+      for (const c of list) {
+        console.log(`- [${c.count} projects] ${c.title} -> suggestedScope=${c.suggestedScope}`);
+      }
     }
     return;
   }

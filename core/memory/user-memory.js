@@ -128,10 +128,35 @@ function rememberMemory(input, { cwd = process.cwd(), env = process.env } = {}) 
   const safeBody = redactAndTruncate(rawBody, maxBodyChars);
 
   const rawScope = String(opts.scope || 'project').trim().toLowerCase();
-  const scope = rawScope === 'global' ? 'user' : rawScope;
-  if (scope !== 'user' && scope !== 'project') {
-    throw new Error(`Invalid memory scope "${opts.scope}": expected "user" or "project"`);
+  const {
+    classifyMemoryScope,
+    extractConflictSignals,
+    computePromotionCandidateKey,
+  } = require('./classify');
+
+  let scope = rawScope === 'global' ? 'user' : rawScope;
+  let classification = null;
+  if (scope === 'auto') {
+    classification = classifyMemoryScope({
+      title: safeTitle,
+      body: safeBody,
+      category: opts.category,
+      conflictKey: opts.conflictKey,
+    });
+    scope = classification.scope;
   }
+  if (scope !== 'user' && scope !== 'project') {
+    throw new Error(`Invalid memory scope "${opts.scope}": expected "user", "project", or "auto"`);
+  }
+
+  const combinedText = `${safeTitle}\n${safeBody}`;
+  const conflictSignals = extractConflictSignals(combinedText, opts.conflictKey || '');
+  const resolvedConflictKey = opts.conflictKey
+    || (classification && classification.conflictKey)
+    || (conflictSignals[0] ? conflictSignals[0].topic : '');
+  const resolvedCandidateKey = opts.promotionCandidateKey
+    || (classification && classification.promotionCandidateKey)
+    || computePromotionCandidateKey(safeBody);
 
   const identity = resolveProjectIdentity(cwd);
   const targetDir = scope === 'user'
@@ -153,12 +178,42 @@ function rememberMemory(input, { cwd = process.cwd(), env = process.env } = {}) 
     ? Boolean(opts.pinned)
     : (opts.source !== 'distill');
 
+  // If this is an explicit memory with a conflict topic, supersede contradicting active entries in the same scope.
+  const supersededIds = Array.isArray(opts.supersedes) ? opts.supersedes.map(String) : [];
+  if (opts.source !== 'distill' && resolvedConflictKey && conflictSignals.length > 0) {
+    const newValue = conflictSignals.find((s) => s.topic === resolvedConflictKey)?.value || '';
+    const activeInScope = listMemoryEntries({
+      cwd,
+      scope,
+      status: 'active',
+      includeLegacyVault: false,
+      includeDigests: false,
+      env,
+    });
+    for (const prev of activeInScope) {
+      if (prev.id === entryId) continue;
+      const prevSignals = extractConflictSignals(`${prev.title}\n${prev.body}`, prev.conflictKey || '');
+      const prevMatch = prevSignals.find((s) => s.topic === resolvedConflictKey);
+      if (prevMatch && newValue && prevMatch.value !== newValue) {
+        archiveEntry(prev, {
+          reason: `Superseded by ${entryId} (${resolvedConflictKey}: ${prevMatch.value} -> ${newValue})`,
+          supersededBy: entryId,
+          cwd,
+          env,
+        });
+        if (!supersededIds.includes(prev.id)) {
+          supersededIds.push(prev.id);
+        }
+      }
+    }
+  }
+
   const meta = {
     id: entryId,
     title: safeTitle,
     scope,
     kind: String(opts.kind || (scope === 'user' ? 'preference' : 'note')),
-    category: String(opts.category || (scope === 'user' ? 'preference' : 'fact')),
+    category: String(opts.category || (classification && classification.category) || (scope === 'user' ? 'preference' : 'fact')),
     ...(scope === 'project'
       ? { projectHash: identity.projectHash, projectName: identity.projectName }
       : {}),
@@ -170,9 +225,9 @@ function rememberMemory(input, { cwd = process.cwd(), env = process.env } = {}) 
     status: String(opts.status || 'active'),
     pinned: isPinned,
     source: String(opts.source || 'explicit'),
-    conflictKey: opts.conflictKey ? String(opts.conflictKey) : undefined,
-    promotionCandidateKey: opts.promotionCandidateKey ? String(opts.promotionCandidateKey) : undefined,
-    supersedes: Array.isArray(opts.supersedes) ? opts.supersedes.map(String) : undefined,
+    conflictKey: resolvedConflictKey || undefined,
+    promotionCandidateKey: resolvedCandidateKey || undefined,
+    supersedes: supersededIds.length > 0 ? supersededIds : undefined,
     version: existing ? existing.version + 1 : 1,
     createdAt: existing?.createdAt || now.toISOString(),
     updatedAt: now.toISOString(),
@@ -181,13 +236,14 @@ function rememberMemory(input, { cwd = process.cwd(), env = process.env } = {}) 
   atomicWriteFile(filePath, serializeEntry(meta, safeBody));
   return {
     ...meta,
-    supersedes: meta.supersedes || [],
-    conflictKey: meta.conflictKey || '',
-    promotionCandidateKey: meta.promotionCandidateKey || '',
+    supersedes: supersededIds,
+    conflictKey: resolvedConflictKey,
+    promotionCandidateKey: resolvedCandidateKey,
     supersededBy: null,
     archivedAt: null,
     archivedReason: null,
     legacy: false,
+    classification,
     body: safeBody,
     filePath,
   };

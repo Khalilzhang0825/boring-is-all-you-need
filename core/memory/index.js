@@ -34,6 +34,23 @@ const {
   initTwoTierStorage,
 } = require('./user-memory');
 const {
+  PRECEDENCE_TIERS,
+  computePromotionCandidateKey,
+  extractConflictSignals,
+  classifyMemoryScope,
+  classifyScope,
+  detectRepoTruth,
+  resolveMemoryPrecedence,
+  enforcePinnedProtection,
+  detectPromotionCandidates,
+} = require('./classify');
+const {
+  DEFAULT_MAX_SNAPSHOTS,
+  createMemorySnapshot,
+  listMemorySnapshots,
+  rollbackMemorySnapshot,
+} = require('./snapshots');
+const {
   loadSessionStartBundle,
   saveSessionSnapshot,
   readTranscriptUsage,
@@ -81,6 +98,19 @@ module.exports = {
   readMemoryEntry,
   updateMemoryEntry,
   initTwoTierStorage,
+  PRECEDENCE_TIERS,
+  computePromotionCandidateKey,
+  extractConflictSignals,
+  classifyMemoryScope,
+  classifyScope,
+  detectRepoTruth,
+  resolveMemoryPrecedence,
+  enforcePinnedProtection,
+  detectPromotionCandidates,
+  DEFAULT_MAX_SNAPSHOTS,
+  createMemorySnapshot,
+  listMemorySnapshots,
+  rollbackMemorySnapshot,
   loadSessionStartBundle,
   saveSessionSnapshot,
   readTranscriptUsage,
