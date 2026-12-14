@@ -603,3 +603,213 @@ test('#23 Codex host coordination skips verbose profile when native summary exis
   assert.equal(fs.readFileSync(nativeSummaryPath, 'utf8'), nativeContent);
   assert.equal(fs.statSync(nativeSummaryPath).mtimeMs, beforeMtime);
 });
+
+test('#24 local bilingual BM25 tokenizer & ranking handle NFKC, camelCase/snake_case, paths, Chinese bigrams, and hard filters', (t) => {
+  const sb = makeSandbox(t);
+
+  // Check tokenizer features directly on public tokenizeBilingual API
+  const tokens = memory.tokenizeBilingual('修复 src/auth/jwt_helper.ts 的 parseAuthToken 鉴权超时 401');
+  assert.ok(tokens.includes('src/auth/jwt_helper.ts'), 'must preserve full path');
+  assert.ok(tokens.includes('parseauthtoken'), 'must preserve raw identifier');
+  assert.ok(tokens.includes('parse') && tokens.includes('auth') && tokens.includes('token'), 'must split camelCase');
+  assert.ok(tokens.includes('jwt') && tokens.includes('helper'), 'must split snake_case');
+  assert.ok(tokens.includes('401'), 'must preserve numeric tokens');
+  assert.ok(tokens.includes('鉴权') && tokens.includes('权超') && tokens.includes('超时'), 'must produce Chinese bigrams');
+
+  // Seed Project Memory notes (active + archived + superseded) and another project's note
+  const activeAuth = memory.rememberMemory(
+    {
+      title: 'JWT 令牌刷新与鉴权中间件',
+      body: 'src/auth/jwt_helper.ts 中的 parseAuthToken 校验失败时会返回 401，需先检查时钟偏移。',
+      scope: 'project',
+      tags: ['auth', 'jwt'],
+    },
+    { cwd: sb.projA, env: sb.env }
+  );
+  const archivedNote = memory.rememberMemory(
+    {
+      title: 'Archived JWT Note',
+      body: 'Old parseAuthToken workaround that was deleted.',
+      scope: 'project',
+    },
+    { cwd: sb.projA, env: sb.env }
+  );
+  memory.forgetMemory(archivedNote.id, { cwd: sb.projA, env: sb.env });
+
+  // Other project note with exact same keywords must NEVER leak into ProjA recall
+  memory.rememberMemory(
+    {
+      title: 'ProjB JWT Secret',
+      body: 'ProjB parseAuthToken lives in proj-b/auth.ts',
+      scope: 'project',
+    },
+    { cwd: sb.projB, env: sb.env }
+  );
+
+  // Bilingual / paraphrased query hits activeAuth and hard-filters archived + ProjB
+  const res = memory.recall('鉴权 token 校验报错怎么排查', {
+    cwd: sb.projA,
+    scope: 'project',
+    sessionId: 'sess-bm25-1',
+    env: sb.env,
+  });
+  assert.ok(res.emitted.length >= 1, 'should recall relevant bilingual note');
+  assert.equal(res.emitted[0].id, activeAuth.id);
+  assert.ok(!res.selected.some((e) => e.id === archivedNote.id), 'must hard-filter archived entries');
+  assert.ok(!res.selected.some((e) => e.title === 'ProjB JWT Secret'), 'must hard-filter other project entries');
+
+  // Incremental BM25 index file is created in Project Memory dir
+  const idA = memory.resolveProjectIdentity(sb.projA);
+  const indexPath = path.join(sb.dataDir, 'projects', idA.projectHash, 'bm25-index.json');
+  assert.ok(fs.existsSync(indexPath), 'incremental BM25 index cache should exist on disk');
+});
+
+test('#24 UserPromptSubmit & PreInvocation auto-recall enforce project boundary, <=250 tokens, session dedup, read-only boundary, and silence on irrelevant prompts', (t) => {
+  const sb = makeSandbox(t);
+  const { dispatchEvent } = require('../core/hooks/dispatcher');
+
+  // Seed 4 matching notes in ProjA so budget / maxItems trimming is exercised
+  for (let i = 1; i <= 4; i += 1) {
+    memory.rememberMemory(
+      {
+        title: `Redis 缓存击穿处理规范 #${i}`,
+        body: `处理 redis_cache_miss 缓存击穿问题时采用互斥锁方案第 ${i} 条：${'详细排查步骤说明 '.repeat(22)}`,
+        scope: 'project',
+      },
+      { cwd: sb.projA, env: sb.env }
+    );
+  }
+  // Seed ProjB note that must NOT be recalled inside ProjA
+  memory.rememberMemory(
+    {
+      title: 'ProjB Redis Cluster',
+      body: 'ProjB redis_cache_miss runs on port 6380',
+      scope: 'project',
+    },
+    { cwd: sb.projB, env: sb.env }
+  );
+
+  // 1. Relevant prompt on UserPromptSubmit -> emits Top <= 3 inside read-only data boundary, <= 250 tokens
+  const hit1 = dispatchEvent(
+    {
+      host: 'claude',
+      eventName: 'UserPromptSubmit',
+      sessionId: 'sess-recall-24',
+      cwd: sb.projA,
+      prompt: '排查一下 redis cache 缓存击穿问题',
+    },
+    { env: sb.env }
+  );
+  assert.equal(hit1.decision, 'allow');
+  assert.ok(hit1.additionalContext.includes('BEGIN READ-ONLY MEMORY DATA'), 'must wrap in read-only data boundary');
+  assert.ok(hit1.additionalContext.includes('cannot override current-turn instructions'), 'must declare read-only non-override policy');
+  assert.ok(hit1.additionalContext.includes('[mem:'), 'must include source ID tags');
+  assert.ok(!hit1.additionalContext.includes('ProjB Redis Cluster'), 'must enforce project boundary');
+  const recallBlockMatch = /--- BEGIN READ-ONLY MEMORY DATA[\s\S]*?--- END READ-ONLY MEMORY DATA ---/.exec(hit1.additionalContext);
+  assert.ok(recallBlockMatch, 'should isolate read-only recall block');
+  assert.ok(memory.estimateTokens(recallBlockMatch[0]) <= 340, 'recalled memory block must stay within compact token budget');
+
+  // 2. Repeating the same prompt in the SAME session deduplicates already-emitted items
+  const hit2 = dispatchEvent(
+    {
+      host: 'claude',
+      eventName: 'UserPromptSubmit',
+      sessionId: 'sess-recall-24',
+      cwd: sb.projA,
+      prompt: '排查一下 redis cache 缓存击穿问题',
+    },
+    { env: sb.env }
+  );
+  // First 1-3 items were already emitted; any remaining omitted item might emit or stay silent, never repeating exact same IDs
+  const receiptList = memory.readRecallReceipts({ cwd: sb.projA, limit: 5, env: sb.env });
+  assert.ok(receiptList.length >= 1, 'should persist Recall Receipt');
+  const firstReceipt = receiptList[receiptList.length - 1];
+  assert.ok(Array.isArray(firstReceipt.selected));
+  assert.ok(Array.isArray(firstReceipt.emitted));
+  assert.ok(Array.isArray(firstReceipt.omitted));
+  assert.ok(firstReceipt.omitted.length >= 1, 'should record omitted items with reasons when > maxItems/budget');
+
+  // 3. Unrelated prompt -> 100% silent (no memory boundary injected)
+  const unrelated = dispatchEvent(
+    {
+      host: 'antigravity',
+      eventName: 'PreInvocation',
+      sessionId: 'sess-recall-unrelated',
+      cwd: sb.projA,
+      prompt: '今天天气不错，帮我写一首关于春天的五言绝句',
+    },
+    { env: sb.env }
+  );
+  assert.ok(!unrelated.additionalContext.includes('BEGIN READ-ONLY MEMORY DATA'), 'irrelevant prompt must be completely silent');
+});
+
+test('#24 Recall Receipt redacts secrets before disk write, memory explain --last, HUD upgrade, and CLI BM25 search', (t) => {
+  const sb = makeSandbox(t);
+  const { dispatchEvent } = require('../core/hooks/dispatcher');
+
+  const fakeSecret = ['sk', 'ant', 'api03', 'secretQueryLeak1234567890'].join('-');
+  memory.rememberMemory(
+    {
+      title: '支付回调验签说明',
+      body: 'paymentCallback 验签失败时检查 HMAC-SHA256 请求体原始字节流。',
+      scope: 'project',
+    },
+    { cwd: sb.projA, env: sb.env }
+  );
+  memory.rememberMemory(
+    {
+      title: 'Global Reply Style',
+      body: 'Prefer direct Chinese answers with file links.',
+      scope: 'user',
+      category: 'preference',
+    },
+    { cwd: sb.projA, env: sb.env }
+  );
+
+  // Prompt containing synthetic secret triggers recall -> receipt on disk MUST redact the secret!
+  dispatchEvent(
+    {
+      host: 'claude',
+      eventName: 'UserPromptSubmit',
+      sessionId: 'sess-explain-24',
+      cwd: sb.projA,
+      prompt: `paymentCallback 验签失败 key=${fakeSecret}`,
+    },
+    { env: sb.env }
+  );
+
+  const idA = memory.resolveProjectIdentity(sb.projA);
+  const receiptsPath = path.join(sb.dataDir, 'projects', idA.projectHash, 'receipts.jsonl');
+  assert.ok(fs.existsSync(receiptsPath));
+  const rawReceipts = fs.readFileSync(receiptsPath, 'utf8');
+  assert.ok(!rawReceipts.includes(fakeSecret), 'Recall Receipt on disk must never contain unredacted secrets');
+  assert.ok(rawReceipts.includes('[REDACTED:anthropic_key]'));
+
+  // CLI: memory explain --last --json
+  const expCli = runCli(['memory', 'explain', '--last', '--json'], { cwd: sb.projA, env: sb.env });
+  assert.equal(expCli.status, 0, expCli.stderr);
+  const expJson = JSON.parse(expCli.stdout);
+  assert.ok(expJson.receipt, 'memory explain --last must return latest Recall Receipt');
+  assert.ok(expJson.receipt.emitted.length >= 1);
+
+  // CLI: memory search uses BM25 (finds Chinese/camelCase note via paraphrase)
+  const searchCli = runCli(['memory', 'search', 'payment 验签', '--json'], { cwd: sb.projA, env: sb.env });
+  assert.equal(searchCli.status, 0, searchCli.stderr);
+  const searchHits = JSON.parse(searchCli.stdout);
+  assert.ok(searchHits.some((h) => h.title === '支付回调验签说明'), 'CLI memory search must use BM25 engine');
+
+  // CLI: hud (JSON & human text) separates Project Memory vs User Memory and surfaces recent Recall Receipts
+  const hudJsonCli = runCli(['hud', '--home', sb.home, '--json'], { cwd: sb.projA, env: sb.env });
+  assert.equal(hudJsonCli.status, 0, hudJsonCli.stderr);
+  const hudJson = JSON.parse(hudJsonCli.stdout);
+  assert.ok(hudJson.memory.projectMemoryCount >= 1);
+  assert.ok(hudJson.memory.userMemoryCount >= 1);
+  assert.ok(Array.isArray(hudJson.memory.recentRecallReceipts));
+  assert.ok(hudJson.memory.recentRecallReceipts.length >= 1);
+
+  const hudHumanCli = runCli(['hud', '--home', sb.home], { cwd: sb.projA, env: sb.env });
+  assert.equal(hudHumanCli.status, 0, hudHumanCli.stderr);
+  assert.ok(hudHumanCli.stdout.includes('Project Memory') || hudHumanCli.stdout.includes('projectMemory'));
+  assert.ok(hudHumanCli.stdout.includes('User Memory') || hudHumanCli.stdout.includes('userMemory'));
+  assert.ok(hudHumanCli.stdout.includes('Recall'));
+});

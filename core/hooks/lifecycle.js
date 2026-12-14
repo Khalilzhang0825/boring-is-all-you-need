@@ -440,6 +440,43 @@ function applyPromptContextTelemetry({
   }
 }
 
+function runPromptMemoryRecall({ event, state, memory, env, contextParts, hookEvent }) {
+  if (!event || !event.prompt || typeof memory.recall !== 'function') {
+    return;
+  }
+  const seenKeys = state && Array.isArray(state.recalledMemoryKeys)
+    ? state.recalledMemoryKeys
+    : [];
+  const res = memory.recall(event.prompt, {
+    cwd: event.cwd || process.cwd(),
+    scope: 'project',
+    sessionId: event.sessionId || 'default',
+    seenKeys,
+    maxItems: 3,
+    maxTokens: 250,
+    targetHost: event.host || '',
+    hookEvent,
+    recordReceipt: true,
+    env,
+  });
+  if (res && res.text) {
+    contextParts.push(res.text);
+  }
+  if (state && res && Array.isArray(res.emittedKeys) && res.emittedKeys.length > 0) {
+    if (!Array.isArray(state.recalledMemoryKeys)) {
+      state.recalledMemoryKeys = [];
+    }
+    for (const k of res.emittedKeys) {
+      if (!state.recalledMemoryKeys.includes(k)) {
+        state.recalledMemoryKeys.push(k);
+      }
+    }
+    if (state.recalledMemoryKeys.length > 100) {
+      state.recalledMemoryKeys = state.recalledMemoryKeys.slice(-100);
+    }
+  }
+}
+
 /**
  * H07 + H02/H04: Match relevant skills and emit context watermark / auto-save status for UserPromptSubmit.
  */
@@ -458,6 +495,15 @@ function handleUserPromptSubmit(event, options = {}) {
     contextParts,
     warnings,
     detectCompaction: false,
+  });
+
+  runPromptMemoryRecall({
+    event,
+    state: options.state,
+    memory,
+    env,
+    contextParts,
+    hookEvent: 'UserPromptSubmit',
   });
 
   if (isHookEnabled('H07', { profiles: ['standard', 'strict'], env }) && event.prompt) {
@@ -502,6 +548,15 @@ function handlePreInvocation(event, options = {}) {
     contextParts,
     warnings,
     detectCompaction: true,
+  });
+
+  runPromptMemoryRecall({
+    event,
+    state,
+    memory,
+    env,
+    contextParts,
+    hookEvent: 'PreInvocation',
   });
 
   if (isHookEnabled('H07', { profiles: ['standard', 'strict'], env }) && event.prompt) {

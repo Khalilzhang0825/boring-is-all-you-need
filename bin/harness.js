@@ -35,7 +35,7 @@ Commands:
   evolve <observe|propose|list|diff|eval|promote|reject|rollback> [options]
   skills dedupe [--home <dir>] [--apply] [--force] [--json]
   git-pre-commit
-  memory <init|remember|forget|ignore|rollback|snapshots|promotions|save|search|read|handoff|ack|doctor|instincts|promote|prune> [options]
+  memory <init|remember|forget|ignore|rollback|snapshots|promotions|explain|save|search|read|handoff|ack|doctor|instincts|promote|prune> [options]
 
 Global Options:
   --home <dir>       Override target home & default HARNESS_DATA_DIR (sandbox safe)
@@ -324,7 +324,7 @@ function handleMemoryCommand(positionals, opts, env) {
   }
 
   if (sub === 'search') {
-    const query = positionals.slice(1).join(' ');
+    const query = positionals.slice(1).join(' ').trim();
     const rawScope = typeof opts.scope === 'string' ? opts.scope : 'all';
     const scope = rawScope === 'global' ? 'user' : rawScope;
     let limit = 20;
@@ -334,26 +334,87 @@ function handleMemoryCommand(positionals, opts, env) {
         throw new Error(`Invalid --limit value: ${opts.limit}`);
       }
     }
-    if (opts.all || opts.project) {
-      const results = memory.queryCrossProjectMemory(query, {
-        cwd,
-        project: typeof opts.project === 'string' ? opts.project : '',
-        all: Boolean(opts.all),
-        limit,
-        env,
-      });
+    if (!query) {
+      const results = opts.all || opts.project
+        ? memory.queryCrossProjectMemory('', {
+            cwd,
+            project: typeof opts.project === 'string' ? opts.project : '',
+            all: Boolean(opts.all),
+            limit,
+            env,
+          })
+        : memory.listMemoryEntries({
+            cwd,
+            scope,
+            kind: typeof opts.kind === 'string' ? opts.kind : '',
+            env,
+          }).slice(0, limit);
       console.log(JSON.stringify(results, null, 2));
       return;
     }
-    const results = memory.vaultSearch(query, {
+    const recalled = memory.recall(query, {
       cwd,
       scope,
       targetHost: typeof opts.target === 'string' ? opts.target : '',
       kind: typeof opts.kind === 'string' ? opts.kind : '',
-      limit,
+      includeAllProjects: Boolean(opts.all),
+      projectFilter: typeof opts.project === 'string' ? opts.project : '',
+      maxItems: limit,
+      maxTokens: 100000,
+      minScore: 0.01,
+      recordReceipt: false,
+      persistIndex: !opts.all && !opts.project && scope === 'project',
       env,
     });
-    console.log(JSON.stringify(results, null, 2));
+    console.log(JSON.stringify(recalled.emitted, null, 2));
+    return;
+  }
+
+  if (sub === 'explain') {
+    const query = typeof opts.query === 'string' ? opts.query : positionals.slice(1).join(' ').trim();
+    const useLast = Boolean(opts.last) || !query;
+    let limit = 5;
+    if (opts.limit !== undefined) {
+      limit = Number(opts.limit);
+      if (!Number.isFinite(limit) || limit <= 0) {
+        throw new Error(`Invalid --limit value: ${opts.limit}`);
+      }
+    }
+    const res = memory.explainRecall(
+      {
+        last: useLast,
+        query,
+        scope: typeof opts.scope === 'string' ? opts.scope : 'project',
+        includeAllProjects: Boolean(opts.all),
+        limit,
+      },
+      { cwd, env }
+    );
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    if (res.mode === 'last') {
+      if (!res.receipt) {
+        console.log('No Recall Receipts recorded yet for this project.');
+        return;
+      }
+      const r = res.receipt;
+      console.log(`Latest Recall Receipt (${r.receiptId} | ${r.hookEvent} | ${r.timestamp}):`);
+      console.log(`  Query: ${r.query}`);
+      console.log(`  Selected: ${r.selected.length} | Emitted: ${r.emitted.length} | Omitted: ${r.omitted.length} | Tokens: ${r.budget.usedTokens}/${r.budget.maxTokens}`);
+      for (const item of r.emitted) {
+        console.log(`  + [emitted] [mem:${item.id}] (${item.scope}, score=${item.score}) ${item.title}`);
+      }
+      for (const item of r.omitted) {
+        console.log(`  - [omitted:${item.reason || 'trimmed'}] [mem:${item.id}] (${item.scope}, score=${item.score}) ${item.title}`);
+      }
+      return;
+    }
+    console.log(`Explain Recall for "${res.query}": selected=${res.selected.length}, emitted=${res.emitted.length}, omitted=${res.omitted.length}`);
+    for (const item of res.emitted) {
+      console.log(`  + [mem:${item.id}] score=${item.score} (bm25=${item.bm25Raw}, path=${item.pathBoost}, trust=${item.trustWeight}, decay=${item.timeDecay}) ${item.title}`);
+    }
     return;
   }
 
@@ -842,6 +903,10 @@ function buildHudReport({ paths, targets, cwd, rulesOpt = '' }) {
   const identity = memory.resolveProjectIdentity(cwd);
   const instincts = memory.listInstincts({ cwd, scope: 'all', env });
   const vaultEntries = memory.vaultSearch('', { cwd, scope: 'all', limit: 100000, env });
+  const projectMemoryEntries = memory.listMemoryEntries({ cwd, scope: 'project', status: 'active', env });
+  const userMemoryEntries = memory.listMemoryEntries({ cwd, scope: 'user', status: 'active', env });
+  const activityMapEntries = memory.loadActivityMap({ env });
+  const recentRecallReceipts = memory.readRecallReceipts({ cwd, limit: 5, env });
   const runtime = readRuntimeTelemetry(dataDir, tryParseJson, warnings);
   const obsPath = path.join(dataDir, 'instincts', 'projects', identity.projectHash, 'observations.jsonl');
   const observations = readRecentObservations(obsPath, tryParseJson, warnings);
@@ -887,6 +952,11 @@ function buildHudReport({ paths, targets, cwd, rulesOpt = '' }) {
       vaultCount: vaultEntries.length,
       pendingHandoffsCount: vaultEntries.filter((entry) => entry.kind === 'handoff' && entry.status === 'pending').length,
       vaultPaths,
+      projectMemoryCount: projectMemoryEntries.length,
+      userMemoryCount: userMemoryEntries.length,
+      pinnedMemoryCount: [...projectMemoryEntries, ...userMemoryEntries].filter((e) => e.pinned).length,
+      activityMapCount: activityMapEntries.length,
+      recentRecallReceipts,
       observationsCount: observations.count,
       recentObservations: observations.recent,
       latestSnapshot,
@@ -925,8 +995,14 @@ function printHudHuman(hud) {
     console.log(`Runtime: active=0/${hud.runtime.totalSessions} | latest=none`);
   }
   console.log(
-    `Memory: instincts=${hud.memory.instinctsCount} (project=${hud.memory.projectInstinctsCount}, global=${hud.memory.globalInstinctsCount}) | vault=${hud.memory.vaultCount} (pendingHandoffs=${hud.memory.pendingHandoffsCount}) | observations=${hud.memory.observationsCount}`
+    `Memory: Project Memory=${hud.memory.projectMemoryCount ?? 0} | User Memory=${hud.memory.userMemoryCount ?? 0} (pinned=${hud.memory.pinnedMemoryCount ?? 0}, activityMap=${hud.memory.activityMapCount ?? 0}) | instincts=${hud.memory.instinctsCount} (project=${hud.memory.projectInstinctsCount}, global=${hud.memory.globalInstinctsCount}) | vault=${hud.memory.vaultCount} (pendingHandoffs=${hud.memory.pendingHandoffsCount}) | observations=${hud.memory.observationsCount}`
   );
+  if (Array.isArray(hud.memory.recentRecallReceipts) && hud.memory.recentRecallReceipts.length > 0) {
+    console.log(`Recent Recall Receipts (${hud.memory.recentRecallReceipts.length}):`);
+    for (const r of hud.memory.recentRecallReceipts.slice(0, 3)) {
+      console.log(`  - [${r.hookEvent}] emitted=${r.emitted.length}/${r.selected.length} omitted=${r.omitted.length} tokens=${r.budget?.usedTokens ?? 0}/${r.budget?.maxTokens ?? 0} query="${r.query}"`);
+    }
+  }
   if (snap.exists) {
     console.log(
       `Snapshot: present (count=${snap.snapshotCount}, session=${snap.sessionId || 'n/a'}, trigger=${snap.trigger || 'n/a'}, model=${snap.model || 'n/a'}, tokens=${snap.contextTokens || 'n/a'})`

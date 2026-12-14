@@ -53,6 +53,7 @@ function createDefaultState(sessionId = 'default') {
     lastContextTokens: 0,
     lastSeenCompactionCount: 0,
     lastRoutedPromptSig: '',
+    recalledMemoryKeys: [],
     updatedAt: new Date().toISOString(),
     endedAt: null,
   };
@@ -105,6 +106,7 @@ function normalizeState(raw, sessionId = 'default') {
       ? raw.lastSeenCompactionCount
       : 0,
     lastRoutedPromptSig: typeof raw.lastRoutedPromptSig === 'string' ? raw.lastRoutedPromptSig : '',
+    recalledMemoryKeys: filterStringArray(raw.recalledMemoryKeys).slice(-100),
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : base.updatedAt,
     endedAt: typeof raw.endedAt === 'string' ? raw.endedAt : null,
   };
