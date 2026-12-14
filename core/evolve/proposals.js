@@ -13,6 +13,7 @@ const {
   tryParseJson,
 } = require('../memory/paths');
 const { clusterObservations } = require('./cluster');
+const { redactSecretsInValue } = require('../memory/secrets');
 
 function getEvolveRoot(env = process.env) {
   return path.join(resolveDataDir(env), 'evolve');
@@ -140,7 +141,7 @@ function saveProposal(proposal, env = process.env) {
   ensureDir(dir);
   const safeId = sanitizeId(proposal.id, 'prop');
   const filePath = path.join(dir, `${safeId}.json`);
-  const copy = { ...proposal, id: safeId };
+  const copy = redactSecretsInValue({ ...proposal, id: safeId });
   delete copy.filePath;
   atomicWriteFile(filePath, `${JSON.stringify(copy, null, 2)}\n`);
   return { ...copy, filePath };
@@ -314,6 +315,7 @@ function generateProposals({ cwd = process.cwd(), allProjects = false, minCount 
     created,
     updated,
     skipped,
+    investigations: clustered.investigations || [],
   };
 }
 

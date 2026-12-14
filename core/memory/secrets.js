@@ -1,5 +1,16 @@
 'use strict';
 
+const COMPLETE_PEM_PRIVATE_KEY_RE =
+  /-----BEGIN (?:(?:RSA|OPENSSH|EC|DSA|ENCRYPTED|PGP)\s+)?PRIVATE KEY(?:\s+BLOCK)?-----[\s\S]*?-----END (?:(?:RSA|OPENSSH|EC|DSA|ENCRYPTED|PGP)\s+)?PRIVATE KEY(?:\s+BLOCK)?-----/g;
+
+const UNCLOSED_PEM_PRIVATE_KEY_RE =
+  /-----BEGIN (?:(?:RSA|OPENSSH|EC|DSA|ENCRYPTED|PGP)\s+)?PRIVATE KEY(?:\s+BLOCK)?-----(?:\r?\n(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash):[^\r\n]*|[A-Za-z0-9+/=]{16,}[ \t]*)(?=\r?\n|$))*/g;
+
+const MULTILINE_YAML_SECRET_RE =
+  /^([ \t]*(?:[A-Za-z0-9_-]*_)?(?:api_key|apikey|secret|token|password|passwd|private_key)['"]?\s*:\s*[|>]-?[ \t]*\r?\n)((?:[ \t]+\S[^\r\n]*(?:\r?\n|$))+)/gim;
+
+const REDACTED_MARKER_RE = /\[REDACTED:[a-z0-9_]+\]/i;
+
 const SECRET_RULES = [
   {
     kind: 'anthropic_key',
@@ -33,7 +44,7 @@ const SECRET_RULES = [
   },
   {
     kind: 'private_key',
-    regex: /(-----BEGIN (?:(?:RSA|OPENSSH|EC|DSA)\s+)?PRIVATE KEY-----|-----BEGIN (?:RSA|OPENSSH|EC|PRIVATE) KEY-----)/g,
+    regex: /(-----BEGIN (?:(?:RSA|OPENSSH|EC|DSA|ENCRYPTED|PGP)\s+)?PRIVATE KEY(?:\s+BLOCK)?-----|-----BEGIN (?:RSA|OPENSSH|EC|PRIVATE) KEY-----)/g,
     group: 1,
   },
   {
@@ -88,13 +99,74 @@ function maskSecret(secret) {
   return `${secret.slice(0, 6)}...${secret.slice(-4)}`;
 }
 
+function lineNumberAt(text, offset) {
+  let line = 1;
+  for (let i = 0; i < offset && i < text.length; i += 1) {
+    if (text[i] === '\n') line += 1;
+  }
+  return line;
+}
+
+function isNonPlaceholderBlock(blockBody) {
+  const tokens = String(blockBody || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) return false;
+  const joined = tokens.join('');
+  if (joined.length < 16) return false;
+  return !tokens.every((tok) => isPlaceholderSecret(tok));
+}
+
 function findPotentialSecrets(text) {
   if (!text || typeof text !== 'string') {
     return [];
   }
   const findings = [];
+  const coveredLines = new Set();
+
+  // 1. Multi-line PEM private key blocks (complete or truncated)
+  for (const re of [COMPLETE_PEM_PRIVATE_KEY_RE, UNCLOSED_PEM_PRIVATE_KEY_RE]) {
+    re.lastIndex = 0;
+    let match;
+    while ((match = re.exec(text)) !== null) {
+      const startLine = lineNumberAt(text, match.index);
+      if (coveredLines.has(startLine)) continue;
+      const lineSpan = match[0].split(/\r?\n/).length;
+      for (let ln = startLine; ln < startLine + lineSpan; ln += 1) {
+        coveredLines.add(ln);
+      }
+      findings.push({
+        kind: 'private_key',
+        line: startLine,
+        preview: '-----BEGIN ... KEY-----',
+      });
+    }
+  }
+
+  // 2. Multi-line YAML secret blocks (e.g., `api_key: |\n  <secret>`)
+  MULTILINE_YAML_SECRET_RE.lastIndex = 0;
+  let yamlMatch;
+  while ((yamlMatch = MULTILINE_YAML_SECRET_RE.exec(text)) !== null) {
+    const blockBody = yamlMatch[2];
+    if (!isNonPlaceholderBlock(blockBody)) continue;
+    const startLine = lineNumberAt(text, yamlMatch.index);
+    if (coveredLines.has(startLine)) continue;
+    const lineSpan = yamlMatch[0].split(/\r?\n/).length;
+    for (let ln = startLine; ln < startLine + lineSpan; ln += 1) {
+      coveredLines.add(ln);
+    }
+    findings.push({
+      kind: 'generic_secret',
+      line: startLine,
+      preview: maskSecret(blockBody.trim()),
+    });
+  }
+
+  // 3. Single-line rules
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i += 1) {
+    if (coveredLines.has(i + 1)) continue;
     const lineText = lines[i];
     const specificRanges = [];
     for (const rule of SECRET_RULES) {
@@ -129,6 +201,25 @@ function redactPotentialSecrets(text) {
     return '';
   }
   let output = text;
+
+  // 1. Redact multi-line private key blocks (complete first, then truncated/unclosed)
+  COMPLETE_PEM_PRIVATE_KEY_RE.lastIndex = 0;
+  output = output.replace(COMPLETE_PEM_PRIVATE_KEY_RE, '[REDACTED:private_key]');
+
+  UNCLOSED_PEM_PRIVATE_KEY_RE.lastIndex = 0;
+  output = output.replace(UNCLOSED_PEM_PRIVATE_KEY_RE, '[REDACTED:private_key]');
+
+  // 2. Redact multi-line YAML secret blocks while keeping trailing newline & subsequent non-indented lines
+  MULTILINE_YAML_SECRET_RE.lastIndex = 0;
+  output = output.replace(MULTILINE_YAML_SECRET_RE, (full, headerLine, blockBody) => {
+    if (!isNonPlaceholderBlock(blockBody)) {
+      return full;
+    }
+    const endsWithNewline = /\r?\n$/.test(blockBody);
+    return `${headerLine}  [REDACTED:generic_secret]${endsWithNewline ? '\n' : ''}`;
+  });
+
+  // 3. Redact single-line secret rules
   for (const rule of SECRET_RULES) {
     rule.regex.lastIndex = 0;
     output = output.replace(rule.regex, (full, captured) => {
@@ -143,7 +234,37 @@ function redactPotentialSecrets(text) {
   return output;
 }
 
+/**
+ * Recursively redact secrets in strings, arrays, and plain objects without mutating the input.
+ */
+function redactSecretsInValue(value, seen = new WeakSet()) {
+  if (typeof value === 'string') {
+    return redactPotentialSecrets(value);
+  }
+  if (!value || typeof value !== 'object') {
+    return value;
+  }
+  if (seen.has(value)) {
+    return '[Circular]';
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => redactSecretsInValue(item, seen));
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    out[k] = redactSecretsInValue(v, seen);
+  }
+  return out;
+}
+
+function hasRedactedSecretMarker(text) {
+  return REDACTED_MARKER_RE.test(String(text || ''));
+}
+
 module.exports = {
   findPotentialSecrets,
   redactPotentialSecrets,
+  redactSecretsInValue,
+  hasRedactedSecretMarker,
 };

@@ -318,7 +318,10 @@ function handleEvolveCommand(positionals, opts, env) {
     if (typeof opts.tokens === 'string' && opts.tokens) {
       detail.routeTokens = opts.tokens.split(',').map((s) => s.trim()).filter(Boolean);
     }
-    const res = evolve.observePattern({ cwd, sessionId: 'cli', type, summary, detail, env });
+    const sessionId = typeof opts.session === 'string' && opts.session.trim()
+      ? opts.session.trim()
+      : `cli-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+    const res = evolve.observePattern({ cwd, sessionId, type, summary, detail, env });
     if (opts.json) {
       console.log(JSON.stringify(res, null, 2));
     } else {

@@ -416,3 +416,128 @@ test('Governed RSI P0/P1 hardening: evidence secret gate, out-of-order rollback 
   const srPromo = evolve.promoteProposal(srProp.id, { cwd: sb.projA, repoRoot: REPO_ROOT, env: sb.env });
   assert.equal(srPromo.promoted, true);
 });
+
+test('Ticket #17: 4 unrelated Bash errors do not merge, same-incident retries fold, and only 2-session verified repairs enter approval queue', (t) => {
+  const sb = makeSandbox(t, 'harness-evolve-t17-');
+
+  // 1. Four unrelated Bash errors in the same session must NOT merge into 1 cluster or generate a global proposal
+  const unrelatedErrors = [
+    'Error: Cannot find module "left-pad" (MODULE_NOT_FOUND)',
+    'Command timed out after 30000ms (ETIMEDOUT)',
+    'src/index.ts(12,5): error TS2322: Type string is not assignable to number (compilation failed)',
+    'ENOSPC: no space left on device, write',
+  ];
+  for (const errText of unrelatedErrors) {
+    dispatchEvent(
+      { host: 'claude', eventName: 'PreToolUse', sessionId: 's-unrelated', cwd: sb.projA, toolName: 'Bash', toolInput: { command: 'npm run build' } },
+      { env: sb.env }
+    );
+    dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId: 's-unrelated', cwd: sb.projA, toolName: 'Bash', toolInput: { command: 'npm run build' }, toolError: errText },
+      { env: sb.env }
+    );
+  }
+
+  const unrelatedClustered = evolve.clusterObservations({ cwd: sb.projA, allProjects: true, minCount: 2, env: sb.env });
+  assert.equal(unrelatedClustered.clusters.length, 0, '4 unrelated Bash errors must not merge into a cluster');
+  assert.equal(unrelatedClustered.investigations.length, 0, '4 unrelated single-occurrence errors must not merge into an investigation');
+  const unrelatedProp = evolve.generateProposals({ cwd: sb.projA, allProjects: true, minCount: 2, env: sb.env });
+  assert.equal(unrelatedProp.created.length, 0, '4 unrelated Bash errors must not create any proposal');
+
+  // 2. Repeated consecutive retries of the SAME error in 1 session fold into 1 incident (no proposal)
+  const retryProj = path.join(sb.root, 'proj-retry');
+  fs.mkdirSync(retryProj, { recursive: true });
+  for (let i = 0; i < 4; i += 1) {
+    dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId: 's-retry-only', cwd: retryProj, toolName: 'Bash', toolInput: { command: 'npm test' }, toolError: 'ENOSPC: no space left on device' },
+      { env: sb.env }
+    );
+  }
+  const retryCluster = evolve.clusterObservations({ cwd: retryProj, minCount: 1, minSessions: 1, env: sb.env });
+  assert.equal(retryCluster.clusters.length, 0, 'Errors without repair evidence must not enter approval clusters');
+  assert.equal(retryCluster.investigations.length, 1);
+  assert.equal(retryCluster.investigations[0].evidenceCount, 1, '4 consecutive retries in one session must fold into 1 incident');
+  assert.equal(retryCluster.investigations[0].rawOccurrenceCount, 4);
+
+  // 3. Recurring errors across 2 independent sessions WITHOUT repair evidence -> investigation only, NOT pending proposal
+  const noRepairProj = path.join(sb.root, 'proj-norepair');
+  fs.mkdirSync(noRepairProj, { recursive: true });
+  for (const sid of ['nr-s1', 'nr-s2']) {
+    dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId: sid, cwd: noRepairProj, toolName: 'Bash', toolInput: { command: 'npm test' }, toolError: 'ETIMEDOUT connecting to db' },
+      { env: sb.env }
+    );
+  }
+  const nrProp = evolve.generateProposals({ cwd: noRepairProj, minCount: 2, env: sb.env });
+  assert.equal(nrProp.created.length, 0, 'Recurring errors lacking repair evidence must not enter pending proposal queue');
+  assert.equal(nrProp.investigations.length, 1, 'Recurring errors lacking repair evidence must be kept as investigation summary');
+
+  // 4. Deterministic repair contract across 2 independent sessions:
+  //    error/block -> successful Edit on target file -> exit-0 test/check command => eligible for approval queue!
+  const repairProj = path.join(sb.root, 'proj-repair');
+  fs.mkdirSync(repairProj, { recursive: true });
+  const targetFile = path.join(repairProj, 'src-calc.js');
+  fs.writeFileSync(targetFile, 'module.exports = (a, b) => a - b;\n', 'utf8');
+
+  for (const sid of ['rep-s1', 'rep-s2']) {
+    // Incident: test failure on target file
+    dispatchEvent(
+      {
+        host: 'claude',
+        eventName: 'PreToolUse',
+        sessionId: sid,
+        cwd: repairProj,
+        toolName: 'Bash',
+        toolInput: { command: 'node --test' },
+      },
+      { env: sb.env }
+    );
+    dispatchEvent(
+      {
+        host: 'claude',
+        eventName: 'PostToolUse',
+        sessionId: sid,
+        cwd: repairProj,
+        toolName: 'Bash',
+        toolInput: { command: 'node --test', filePath: targetFile },
+        toolError: 'AssertionError: src-calc.js expected 5 got 1',
+      },
+      { env: sb.env }
+    );
+    // Successful Edit on target file
+    dispatchEvent(
+      {
+        host: 'claude',
+        eventName: 'PostToolUse',
+        sessionId: sid,
+        cwd: repairProj,
+        toolName: 'Edit',
+        toolInput: { filePath: targetFile, oldString: 'a - b', newString: 'a + b' },
+      },
+      { env: sb.env }
+    );
+    // Subsequent test command exits 0 (no toolError)
+    dispatchEvent(
+      {
+        host: 'claude',
+        eventName: 'PostToolUse',
+        sessionId: sid,
+        cwd: repairProj,
+        toolName: 'Bash',
+        toolInput: { command: 'node --test' },
+      },
+      { env: sb.env }
+    );
+  }
+
+  const repCluster = evolve.clusterObservations({ cwd: repairProj, minCount: 2, env: sb.env });
+  assert.equal(repCluster.clusters.length, 1, '2-session error -> successful edit -> exit-0 verify must qualify');
+  assert.equal(repCluster.clusters[0].hasValidRepairEvidence, true);
+  assert.equal(repCluster.clusters[0].repairEvidence.method, 'edit-and-verify');
+  assert.equal(repCluster.clusters[0].sessions.length, 2);
+  assert.equal(repCluster.clusters[0].recommendedScope, 'project');
+
+  const repProp = evolve.generateProposals({ cwd: repairProj, minCount: 2, env: sb.env });
+  assert.equal(repProp.created.length, 1);
+  assert.equal(repProp.created[0].scope, 'project');
+});

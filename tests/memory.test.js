@@ -982,3 +982,58 @@ test('Ticket #15: pending handoffs are filtered before limit cap and deduplicate
   assert.equal(bundleDualAfterAck.sections.handoffs, '', 'Acknowledged handoff must not reappear in SessionStart');
   assert.ok(!bundleDualAfterAck.text.includes('Check migration script before deploy'));
 });
+
+test('Ticket #17: multi-line PEM/token secret redaction scrubs before truncation and leaves zero residue on disk', (t) => {
+  const sb = makeSandbox(t);
+  const pemBody1 = 'MIIEpAIBAAKCAQEAtokenbodyline1synthetic9876543210';
+  const pemBody2 = 'Q29udGludWF0aW9uTGluZTJzeW50aGV0aWMxMjM0NTY3ODkw';
+  const fullPem = [
+    '-----BEGIN RSA PRIVATE KEY-----',
+    pemBody1,
+    pemBody2,
+    '-----END RSA PRIVATE KEY-----',
+  ].join('\n');
+  const unclosedPem = [
+    '-----BEGIN OPENSSH PRIVATE KEY-----',
+    pemBody1,
+    pemBody2,
+  ].join('\n');
+  const multilineYaml = [
+    'api_key: |',
+    '  super_secret_multiline_token_alpha_987654321',
+    '  super_secret_multiline_token_beta_123456789',
+    'normal_field: visible_ok',
+  ].join('\n');
+
+  const redactedPem = memory.redactPotentialSecrets(fullPem);
+  assert.ok(redactedPem.includes('[REDACTED:private_key]'));
+  assert.ok(!redactedPem.includes(pemBody1), 'Multi-line PEM body line 1 must be redacted');
+  assert.ok(!redactedPem.includes(pemBody2), 'Multi-line PEM body line 2 must be redacted');
+
+  const redactedUnclosed = memory.redactPotentialSecrets(unclosedPem);
+  assert.ok(redactedUnclosed.includes('[REDACTED:private_key]'));
+  assert.ok(!redactedUnclosed.includes(pemBody1), 'Truncated PEM body line 1 must be redacted');
+  assert.ok(!redactedUnclosed.includes(pemBody2), 'Truncated PEM body line 2 must be redacted');
+
+  const redactedYaml = memory.redactPotentialSecrets(multilineYaml);
+  assert.ok(redactedYaml.includes('[REDACTED:generic_secret]'));
+  assert.ok(!redactedYaml.includes('super_secret_multiline_token_alpha_987654321'));
+  assert.ok(!redactedYaml.includes('super_secret_multiline_token_beta_123456789'));
+  assert.ok(redactedYaml.includes('normal_field: visible_ok'));
+
+  // Recording observation with multi-line private key + long prefix must redact BEFORE truncation & disk write
+  const longPrefix = 'A'.repeat(180);
+  const obsRes = memory.recordObservation({
+    cwd: sb.projA,
+    sessionId: 'sec-disk-1',
+    type: 'tool-failure',
+    summary: `${longPrefix}\n${fullPem}`,
+    detail: { error: `${fullPem}\n${multilineYaml}` },
+    env: sb.env,
+  });
+  const diskRaw = fs.readFileSync(obsRes.path, 'utf8');
+  assert.ok(!diskRaw.includes(pemBody1), 'observations.jsonl must contain zero PEM body residue');
+  assert.ok(!diskRaw.includes(pemBody2), 'observations.jsonl must contain zero PEM body line 2 residue');
+  assert.ok(!diskRaw.includes('super_secret_multiline_token_alpha_987654321'), 'observations.jsonl must contain zero YAML secret residue');
+  assert.ok(diskRaw.includes('[REDACTED:private_key]'));
+});

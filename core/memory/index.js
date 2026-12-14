@@ -6,7 +6,12 @@ const {
   resolveProjectIdentity,
   detectProjectStack,
 } = require('./paths');
-const { findPotentialSecrets, redactPotentialSecrets } = require('./secrets');
+const {
+  findPotentialSecrets,
+  redactPotentialSecrets,
+  redactSecretsInValue,
+  hasRedactedSecretMarker,
+} = require('./secrets');
 const {
   DEFAULT_SESSION_MAX_CHARS,
   loadSessionStartBundle,
@@ -38,6 +43,8 @@ module.exports = {
   detectProjectStack,
   findPotentialSecrets,
   redactPotentialSecrets,
+  redactSecretsInValue,
+  hasRedactedSecretMarker,
   DEFAULT_SESSION_MAX_CHARS,
   loadSessionStartBundle,
   saveSessionSnapshot,

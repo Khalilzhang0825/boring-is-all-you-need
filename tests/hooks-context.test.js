@@ -1074,14 +1074,15 @@ test('H20 observation learning: PreToolUse blocks/warns and PostToolUse preserve
   assert.equal(obsMemory.calls.recordObservation[3].detail.ruleId, 'SF01');
 
   recordPostToolObservation(
-    { cwd: projectDir, sessionId: 'obs-1', toolName: 'Bash', toolError: 'exit 1' },
+    { cwd: projectDir, sessionId: 'obs-1', toolName: 'Bash', toolError: 'ENOSPC: no space left on device' },
     { env, memory: obsMemory }
   );
   assert.equal(obsMemory.calls.recordObservation[4].type, 'tool-failure');
-  assert.equal(obsMemory.calls.recordObservation[4].detail.ruleId, 'H20:Bash');
+  assert.equal(obsMemory.calls.recordObservation[4].detail.errorCategory, 'disk-full');
+  assert.equal(obsMemory.calls.recordObservation[4].detail.ruleId, undefined, 'Generic H20:Bash must not override root-cause clustering');
 
-  // End-to-end with real core/memory + core/evolve: 4 repeated H10 blocks are observed on Stop without silent activation,
-  // then surface at SessionStart once explicitly proposed & promoted through Eval-Gate.
+  // End-to-end with real core/memory + core/evolve:
+  // (a) 4 retries in 1 session without repair evidence do NOT create a pending proposal
   for (let i = 0; i < 4; i += 1) {
     const b = dispatchEvent(
       { host: 'claude', eventName: 'PreToolUse', sessionId: 'obs-real', cwd: projectDir, toolName: 'Bash', toolInput: { command: `git commit --no-verify -m "msg-${i}"` } },
@@ -1100,6 +1101,25 @@ test('H20 observation learning: PreToolUse blocks/warns and PostToolUse preserve
   assert.doesNotMatch(beforePromote.additionalContext, /## Active Instincts/);
 
   const evolve = require('../core/evolve');
+  const unverifiedRes = evolve.generateProposals({ cwd: projectDir, minCount: 2, env });
+  assert.equal(unverifiedRes.created.length, 0, 'Same-session retries without repair evidence must not enter proposal queue');
+
+  // (b) Across 2 independent sessions with successful edit + exit-0 verification -> qualifies, promotes, and surfaces at SessionStart
+  for (const sid of ['obs-verified-1', 'obs-verified-2']) {
+    const b = dispatchEvent(
+      { host: 'claude', eventName: 'PreToolUse', sessionId: sid, cwd: projectDir, toolName: 'Bash', toolInput: { command: 'git commit --no-verify -m "wip"' } },
+      { env }
+    );
+    assert.equal(b.decision, 'block');
+    dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId: sid, cwd: projectDir, toolName: 'Edit', toolInput: { filePath: targetFile, oldString: 'const a = 1;', newString: 'const a = 2;' } },
+      { env }
+    );
+    dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId: sid, cwd: projectDir, toolName: 'Bash', toolInput: { command: 'npm test' } },
+      { env }
+    );
+  }
   const propRes = evolve.generateProposals({ cwd: projectDir, minCount: 2, env });
   assert.ok(propRes.created.length >= 1);
   const promoRes = evolve.promoteProposal(propRes.created[0].id, { cwd: projectDir, env });

@@ -53,6 +53,7 @@ function createDefaultState(sessionId = 'default') {
     lastContextTokens: 0,
     lastSeenCompactionCount: 0,
     lastRoutedPromptSig: '',
+    lastToolAttempt: null,
     updatedAt: new Date().toISOString(),
     endedAt: null,
   };
@@ -73,6 +74,19 @@ function normalizeRecentTools(value) {
     .filter((item) => item && typeof item.tool === 'string' && typeof item.sig === 'string')
     .slice(-MAX_RECENT_TOOLS)
     .map((item) => ({ tool: item.tool, sig: item.sig }));
+}
+
+function normalizeLastToolAttempt(raw) {
+  if (!raw || typeof raw !== 'object' || typeof raw.attemptId !== 'string' || !raw.attemptId) {
+    return null;
+  }
+  return {
+    attemptId: raw.attemptId.slice(0, 64),
+    toolName: typeof raw.toolName === 'string' ? raw.toolName.slice(0, 64) : '',
+    filePath: typeof raw.filePath === 'string' ? raw.filePath.slice(0, 300) : '',
+    command: typeof raw.command === 'string' ? raw.command.slice(0, 200) : '',
+    startedAt: typeof raw.startedAt === 'string' ? raw.startedAt : '',
+  };
 }
 
 function normalizeState(raw, sessionId = 'default') {
@@ -105,6 +119,7 @@ function normalizeState(raw, sessionId = 'default') {
       ? raw.lastSeenCompactionCount
       : 0,
     lastRoutedPromptSig: typeof raw.lastRoutedPromptSig === 'string' ? raw.lastRoutedPromptSig : '',
+    lastToolAttempt: normalizeLastToolAttempt(raw.lastToolAttempt),
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : base.updatedAt,
     endedAt: typeof raw.endedAt === 'string' ? raw.endedAt : null,
   };

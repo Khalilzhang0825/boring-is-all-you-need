@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { CORE_RULES_MAX_LINES, EVOLVE_BUDGET } = require('../constants');
-const { findPotentialSecrets } = require('../memory/secrets');
+const { findPotentialSecrets, hasRedactedSecretMarker } = require('../memory/secrets');
 const { listInstincts } = require('../memory/instincts');
 const { dispatchEvent } = require('../hooks/dispatcher');
 const { scanSilentFailures } = require('../hooks/guards/silent-failure-detector');
@@ -241,20 +241,30 @@ function evaluateProposalGate(proposal, { cwd = process.cwd(), repoRoot = REPO_R
   const checks = [];
   const reasons = [];
 
-  // 1. Secret Gate (scan title, payload, AND evidence so nothing promoted can leak credentials)
+  // 1. Secret Gate (scan title, payload, AND evidence for raw secrets or redacted credential residue)
   const serialized = JSON.stringify({
     title: proposal.title || '',
     payload: proposal.payload || {},
     evidence: proposal.evidence || [],
   });
   const secrets = findPotentialSecrets(serialized);
-  const secretOk = secrets.length === 0;
+  const hasRedacted = hasRedactedSecretMarker(serialized);
+  const secretOk = secrets.length === 0 && !hasRedacted;
+  const secretDetail = secrets.length > 0
+    ? `Secret detected: ${secrets.map((s) => s.kind).join(', ')}`
+    : (hasRedacted ? 'Redacted credential residue detected in proposal payload or evidence' : 'No potential secrets in proposal payload');
   checks.push({
     name: 'gate:zero-secrets',
     ok: secretOk,
-    detail: secretOk ? 'No potential secrets in proposal payload' : `Secret detected: ${secrets.map((s) => s.kind).join(', ')}`,
+    detail: secretDetail,
   });
-  if (!secretOk) reasons.push(`Secret leakage detected (${secrets.map((s) => s.kind).join(', ')})`);
+  if (!secretOk) {
+    reasons.push(
+      secrets.length > 0
+        ? `Secret leakage detected (${secrets.map((s) => s.kind).join(', ')})`
+        : 'Secret leakage detected (redacted credential residue in proposal)'
+    );
+  }
 
   // 2. Global Core Rules Line Budget Gate
   const coreRulesPath = path.join(repoRoot, 'core', 'rules', 'global.core.md');

@@ -7,6 +7,8 @@ const { execFileSync } = require('node:child_process');
 const { BRAND_NAME } = require('../constants');
 const { resolveHomeDir } = require('../memory/paths');
 const { fitFinalContextOutput } = require('../memory/sessions');
+const { redactPotentialSecrets, redactSecretsInValue } = require('../memory/secrets');
+const { classifyErrorCategory } = require('../memory/instincts');
 const { isHookEnabled, resolveHookProfile } = require('./lib/flags');
 const {
   computeToolSignature,
@@ -611,6 +613,13 @@ function extractRuleId(guardResult, text = '') {
   return '';
 }
 
+const VERIFICATION_CMD_RE =
+  /(?:^|[;&|]\s*)(?:(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|lint|typecheck|check|build|verify))|node\s+--test|npx\s+(?:vitest|jest|mocha|tsc|eslint|biome)|vitest|jest|mocha|pytest|python3?\s+-m\s+(?:pytest|unittest|py_compile)|go\s+(?:test|vet|build)|cargo\s+(?:test|check|clippy)|tsc\b|eslint\b|biome\s+check|ruff\s+check|make\s+(?:test|check))\b/i;
+
+function isVerificationCommand(command) {
+  return VERIFICATION_CMD_RE.test(String(command || '').trim());
+}
+
 function recordGuardObservation(event, guardResult, options = {}) {
   const { env = process.env } = options;
   if (!guardResult || typeof guardResult !== 'object') {
@@ -624,21 +633,24 @@ function recordGuardObservation(event, guardResult, options = {}) {
   const cwd = event.cwd || process.cwd();
   const sessionId = event.sessionId || 'default';
   const filePath = (event.toolInput && event.toolInput.filePath) || '';
+  const attemptId = event.attemptId || '';
 
   if (guardResult.decision === 'block') {
     const ruleId = extractRuleId(guardResult, guardResult.reason) || 'H20';
     const isSilentFailure = /\bSF0[1-4]\b/i.test(`${ruleId} ${guardResult.reason || ''}`);
+    const safeReason = redactPotentialSecrets(String(guardResult.reason || ''));
     memory.recordObservation({
       cwd,
       sessionId,
       type: 'guard-block',
-      summary: `Guard blocked ${event.toolName || 'tool'}: ${String(guardResult.reason || '').slice(0, 160)}`,
+      summary: `Guard blocked ${event.toolName || 'tool'}: ${safeReason.slice(0, 160)}`,
       detail: {
         ruleId,
         ...(isSilentFailure ? { category: 'silent-failure' } : {}),
+        ...(attemptId ? { attemptId } : {}),
         toolName: event.toolName || '',
         filePath,
-        reason: String(guardResult.reason || ''),
+        reason: safeReason.slice(0, 400),
       },
       env,
     });
@@ -648,17 +660,20 @@ function recordGuardObservation(event, guardResult, options = {}) {
   if (Array.isArray(guardResult.warnings) && guardResult.warnings.length > 0) {
     const ruleId = extractRuleId(guardResult, guardResult.warnings[0]) || 'H20';
     const isSilentFailure = /\bSF0[1-4]\b/i.test(`${ruleId} ${guardResult.warnings[0] || ''}`);
+    const safeWarnings = redactSecretsInValue(guardResult.warnings);
+    const firstSafe = String(safeWarnings[0] || '');
     memory.recordObservation({
       cwd,
       sessionId,
       type: 'guard-warn',
-      summary: `Guard warned on ${event.toolName || 'tool'}: ${String(guardResult.warnings[0]).slice(0, 160)}`,
+      summary: `Guard warned on ${event.toolName || 'tool'}: ${firstSafe.slice(0, 160)}`,
       detail: {
         ruleId,
         ...(isSilentFailure ? { category: 'silent-failure' } : {}),
+        ...(attemptId ? { attemptId } : {}),
         toolName: event.toolName || '',
         filePath,
-        warnings: guardResult.warnings,
+        warnings: safeWarnings,
       },
       env,
     });
@@ -691,18 +706,25 @@ function recordPostToolObservation(event, options = {}) {
   const cwd = event.cwd || process.cwd();
   const sessionId = event.sessionId || 'default';
   const filePath = (event.toolInput && event.toolInput.filePath) || '';
+  const command = String((event.toolInput && (event.toolInput.command || event.toolInput.cmd)) || '');
+  const attemptId = event.attemptId || '';
 
   if (event.toolError) {
+    const safeError = redactPotentialSecrets(String(event.toolError));
+    const safeCommand = redactPotentialSecrets(command);
+    const errorCategory = classifyErrorCategory(safeError);
     memory.recordObservation({
       cwd,
       sessionId,
       type: 'tool-failure',
-      summary: `${event.toolName || 'tool'} failed: ${String(event.toolError).slice(0, 160)}`,
+      summary: `${event.toolName || 'tool'} failed: ${safeError.slice(0, 160)}`,
       detail: {
-        ruleId: event.toolName ? `H20:${event.toolName}` : 'H20',
+        ...(errorCategory ? { errorCategory } : {}),
+        ...(attemptId ? { attemptId } : {}),
         toolName: event.toolName || '',
+        ...(safeCommand ? { command: safeCommand.slice(0, 200) } : {}),
         filePath,
-        error: String(event.toolError).slice(0, 300),
+        error: safeError.slice(0, 300),
       },
       env,
     });
@@ -719,9 +741,34 @@ function recordPostToolObservation(event, options = {}) {
       sessionId,
       type: 'file-edit',
       summary: `Edited ${filePath || 'file'} via ${event.toolName}`,
-      detail: { ruleId: 'H20', toolName: event.toolName, filePath },
+      detail: {
+        ...(attemptId ? { attemptId } : {}),
+        toolName: event.toolName,
+        filePath,
+      },
       env,
     });
+    return;
+  }
+
+  if (event.toolName === 'Bash' && command && isVerificationCommand(command)) {
+    const exitCode = Number.isFinite(Number(event.exitCode)) ? Number(event.exitCode) : 0;
+    if (exitCode === 0) {
+      const safeCommand = redactPotentialSecrets(command);
+      memory.recordObservation({
+        cwd,
+        sessionId,
+        type: 'verification-pass',
+        summary: `Verification passed: ${safeCommand.slice(0, 120)}`,
+        detail: {
+          ...(attemptId ? { attemptId } : {}),
+          toolName: 'Bash',
+          command: safeCommand.slice(0, 200),
+          exitCode: 0,
+        },
+        env,
+      });
+    }
   }
 }
 
