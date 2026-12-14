@@ -5,7 +5,10 @@ const os = require('node:os');
 const path = require('node:path');
 const { CORE_RULES_MAX_LINES, EVOLVE_BUDGET } = require('../constants');
 const { resolveProjectIdentity } = require('../memory/paths');
-const { findPotentialSecrets, hasRedactedSecretMarker } = require('../memory/secrets');
+const {
+  findSecretsInValue,
+  hasRedactedSecretMarkerInValue,
+} = require('../memory/secrets');
 const { listInstincts, upsertInstinct } = require('../memory/instincts');
 const { loadSessionStartBundle } = require('../memory/sessions');
 const { dispatchEvent } = require('../hooks/dispatcher');
@@ -532,14 +535,14 @@ function evaluateProposalGate(proposal, { cwd = process.cwd(), repoRoot = REPO_R
     }
   }
 
-  // 1. Secret Gate (scan title, payload, AND evidence for raw secrets or redacted credential residue)
-  const serialized = JSON.stringify({
+  // 1. Secret Gate (scan raw unescaped string leaves across title, payload, AND evidence)
+  const secretScanTarget = {
     title: proposal.title || '',
     payload: proposal.payload || {},
     evidence: proposal.evidence || [],
-  });
-  const secrets = findPotentialSecrets(serialized);
-  const hasRedacted = hasRedactedSecretMarker(serialized);
+  };
+  const secrets = findSecretsInValue(secretScanTarget);
+  const hasRedacted = hasRedactedSecretMarkerInValue(secretScanTarget);
   const secretOk = secrets.length === 0 && !hasRedacted;
   const secretDetail = secrets.length > 0
     ? `Secret detected: ${secrets.map((s) => s.kind).join(', ')}`

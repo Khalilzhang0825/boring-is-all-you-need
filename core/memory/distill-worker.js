@@ -11,6 +11,7 @@ const {
   atomicWriteFile,
   tryParseJson,
 } = require('./paths');
+const { isPrivateWorkspace } = require('./private-workspace');
 const {
   redactSecretsStrict,
   packageDistillationInput,
@@ -23,6 +24,8 @@ const DEFAULT_COOLDOWN_MS = 60000;
 const DEFAULT_STALE_LOCK_MS = 300000; // 5 minutes
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_HTTP_MODEL = 'gpt-4o-mini';
+const MAX_HTTP_RESPONSE_BYTES = 1024 * 1024; // 1MB response body cap
+const STALE_EVICT_LOCK_MS = 10000;
 
 function parseBoolFlag(value) {
   if (typeof value === 'boolean') return value;
@@ -49,11 +52,11 @@ function getWorkerConfigPaths(env = process.env) {
 }
 
 function getWorkerLockPath(env = process.env) {
-  return path.join(resolveDataDir(env), 'runtime', 'distill-worker.lock');
+  return path.join(resolveDataDir(env), 'worker', 'distill-worker.lock');
 }
 
 function getWorkerStatusPath(env = process.env) {
-  return path.join(resolveDataDir(env), 'runtime', 'distill-worker-status.json');
+  return path.join(resolveDataDir(env), 'worker', 'distill-worker-status.json');
 }
 
 /**
@@ -233,13 +236,26 @@ function isPidAlive(pid) {
 }
 
 function inspectWorkerLock(lockPath, { staleLockMs = DEFAULT_STALE_LOCK_MS, nowMs = Date.now() } = {}) {
-  if (!fs.existsSync(lockPath)) {
-    return { exists: false, stale: false, data: null };
+  let raw;
+  try {
+    raw = fs.readFileSync(lockPath, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return { exists: false, stale: false, data: null };
+    }
+    throw err;
   }
-  const raw = fs.readFileSync(lockPath, 'utf8');
   const parsed = tryParseJson(raw);
   if (!parsed.ok || !parsed.value || typeof parsed.value !== 'object') {
-    const stat = fs.statSync(lockPath);
+    let stat;
+    try {
+      stat = fs.statSync(lockPath);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        return { exists: false, stale: false, data: null };
+      }
+      throw err;
+    }
     return {
       exists: true,
       stale: nowMs - stat.mtimeMs >= staleLockMs,
@@ -260,6 +276,61 @@ function inspectWorkerLock(lockPath, { staleLockMs = DEFAULT_STALE_LOCK_MS, nowM
     deadPid,
     data,
   };
+}
+
+function tryEvictStaleLock(lockPath, { staleLockMs, nowMs }) {
+  const evictPath = `${lockPath}.evict`;
+  let evictFd = null;
+  try {
+    evictFd = fs.openSync(evictPath, 'wx');
+  } catch (err) {
+    if (err && err.code === 'EEXIST') {
+      try {
+        const st = fs.statSync(evictPath);
+        if (nowMs - st.mtimeMs >= STALE_EVICT_LOCK_MS) {
+          fs.unlinkSync(evictPath);
+        }
+      } catch (statErr) {
+        if (statErr && statErr.code !== 'ENOENT' && process.env.HARNESS_DEBUG === '1') {
+          process.stderr.write(`[harness:distill-worker] evict lock check failed: ${statErr.message}\n`);
+        }
+      }
+      return false;
+    }
+    return false;
+  }
+
+  try {
+    // Re-inspect under the exclusive eviction lock so we never unlink a freshly acquired live lock.
+    const recheck = inspectWorkerLock(lockPath, { staleLockMs, nowMs });
+    if (!recheck.exists) {
+      return true;
+    }
+    if (!recheck.stale) {
+      return false;
+    }
+    try {
+      fs.unlinkSync(lockPath);
+      return true;
+    } catch (unlinkErr) {
+      return Boolean(unlinkErr && unlinkErr.code === 'ENOENT');
+    }
+  } finally {
+    try {
+      fs.closeSync(evictFd);
+    } catch (closeErr) {
+      if (process.env.HARNESS_DEBUG === '1') {
+        process.stderr.write(`[harness:distill-worker] evict fd close failed: ${closeErr.message}\n`);
+      }
+    }
+    try {
+      fs.unlinkSync(evictPath);
+    } catch (unlinkErr) {
+      if (unlinkErr && unlinkErr.code !== 'ENOENT' && process.env.HARNESS_DEBUG === '1') {
+        process.stderr.write(`[harness:distill-worker] evict lock cleanup failed: ${unlinkErr.message}\n`);
+      }
+    }
+  }
 }
 
 function acquireWorkerLock(lockPath, { staleLockMs = DEFAULT_STALE_LOCK_MS, nowMs = Date.now() } = {}) {
@@ -286,15 +357,13 @@ function acquireWorkerLock(lockPath, { staleLockMs = DEFAULT_STALE_LOCK_MS, nowM
         throw err;
       }
       const info = inspectWorkerLock(lockPath, { staleLockMs, nowMs });
-      if (info.exists && info.stale && attempt === 0) {
-        try {
-          fs.unlinkSync(lockPath);
-        } catch (unlinkErr) {
-          if (!unlinkErr || unlinkErr.code !== 'ENOENT') {
-            return { acquired: false, reason: 'locked', holder: info.data };
-          }
-        }
+      if (!info.exists && attempt === 0) {
         continue;
+      }
+      if (info.exists && info.stale && attempt === 0) {
+        if (tryEvictStaleLock(lockPath, { staleLockMs, nowMs })) {
+          continue;
+        }
       }
       return { acquired: false, reason: 'locked', holder: info.data };
     }
@@ -567,6 +636,59 @@ async function runCommandDriver(inputPackage, config, options = {}) {
   }
 }
 
+async function readResponseTextBounded(response, maxBytes = MAX_HTTP_RESPONSE_BYTES) {
+  if (response && response.headers && typeof response.headers.get === 'function') {
+    const rawLen = response.headers.get('content-length');
+    const declaredLen = rawLen !== null ? Number(rawLen) : NaN;
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      if (response.body && typeof response.body.cancel === 'function') {
+        await response.body.cancel().catch((cancelErr) => {
+          if (process.env.HARNESS_DEBUG === '1') {
+            process.stderr.write(`[harness:distill-worker] response cancel failed: ${cancelErr.message}\n`);
+          }
+        });
+      }
+      return { ok: false, code: 'RESPONSE_TOO_LARGE', error: `HTTP response exceeded ${maxBytes} byte limit (content-length=${declaredLen})` };
+    }
+  }
+
+  if (response && response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          const buf = value instanceof Uint8Array ? value : Buffer.from(value);
+          totalBytes += buf.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch((cancelErr) => {
+              if (process.env.HARNESS_DEBUG === '1') {
+                process.stderr.write(`[harness:distill-worker] stream cancel failed: ${cancelErr.message}\n`);
+              }
+            });
+            return { ok: false, code: 'RESPONSE_TOO_LARGE', error: `HTTP response body exceeded ${maxBytes} byte limit` };
+          }
+          chunks.push(buf);
+        }
+      }
+    } finally {
+      if (typeof reader.releaseLock === 'function') {
+        reader.releaseLock();
+      }
+    }
+    return { ok: true, text: Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8') };
+  }
+
+  const text = typeof response.text === 'function' ? await response.text() : '';
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    return { ok: false, code: 'RESPONSE_TOO_LARGE', error: `HTTP response body exceeded ${maxBytes} byte limit` };
+  }
+  return { ok: true, text };
+}
+
 /**
  * OpenAI-compatible HTTP driver using Node 20+ native `fetch` (zero external npm dependencies).
  * Works with OpenAI-compatible cloud APIs and local Ollama (`http://127.0.0.1:11434/v1`).
@@ -633,7 +755,8 @@ async function runHttpDriver(inputPackage, config, options = {}) {
     if (!response.ok) {
       let errBody = '';
       try {
-        errBody = (await response.text()).slice(0, 200);
+        const errRead = await readResponseTextBounded(response, 16384);
+        errBody = errRead.ok ? errRead.text.slice(0, 200) : '';
       } catch (readErr) {
         if (process.env.HARNESS_DEBUG === '1') {
           process.stderr.write(`[harness:distill-worker] failed to read HTTP error body: ${readErr && readErr.message ? readErr.message : String(readErr)}\n`);
@@ -648,7 +771,15 @@ async function runHttpDriver(inputPackage, config, options = {}) {
       };
     }
 
-    const rawText = await response.text();
+    const bodyRead = await readResponseTextBounded(response, MAX_HTTP_RESPONSE_BYTES);
+    if (!bodyRead.ok) {
+      return {
+        ok: false,
+        code: bodyRead.code,
+        error: sanitizeErrorSummary(bodyRead.error, apiKey),
+      };
+    }
+    const rawText = bodyRead.text;
     const parsed = tryParseJson(rawText);
     if (!parsed.ok || !parsed.value || typeof parsed.value !== 'object') {
       return {
@@ -710,6 +841,10 @@ async function runDistillWorker({
     return { ok: true, skipped: true, reason: 'recursion-guard' };
   }
 
+  if (isPrivateWorkspace(cwd, { env }).isPrivate) {
+    return { ok: true, skipped: true, reason: 'private-workspace' };
+  }
+
   const config = resolveWorkerConfig({ env, configOverride });
   if (!config.enabled) {
     return { ok: true, skipped: true, reason: 'disabled' };
@@ -740,13 +875,13 @@ async function runDistillWorker({
   }
 
   const lockPath = getWorkerLockPath(env);
-  const lock = acquireWorkerLock(lockPath, { staleLockMs: config.staleLockMs, nowMs });
-  if (!lock.acquired) {
-    return { ok: true, skipped: true, reason: 'locked' };
-  }
-
   const runAtIso = new Date(nowMs).toISOString();
+  let lock = null;
   try {
+    lock = acquireWorkerLock(lockPath, { staleLockMs: config.staleLockMs, nowMs });
+    if (!lock.acquired) {
+      return { ok: true, skipped: true, reason: 'locked' };
+    }
     let driverResult;
     if (config.driver === 'http') {
       driverResult = await runHttpDriver(pkg, config, { fetchImpl });
@@ -793,7 +928,9 @@ async function runDistillWorker({
       env,
       pipeline,
       source: `distill-worker:${config.driver}`,
+      processedSessions: Array.isArray(pkg.packagedSessions) ? pkg.packagedSessions : null,
       processedSessionIds: pkg.pendingSessions.map((s) => s.id),
+      processedSessionFiles: Array.isArray(pkg.packagedSnapshotFiles) ? pkg.packagedSnapshotFiles : [],
     });
 
     if (!applyResult.ok) {
@@ -880,7 +1017,9 @@ async function runDistillWorker({
       error: safeError,
     };
   } finally {
-    releaseWorkerLock(lockPath, lock.token);
+    if (lock && lock.acquired) {
+      releaseWorkerLock(lockPath, lock.token);
+    }
   }
 }
 
@@ -899,6 +1038,10 @@ function spawnDistillWorkerIfNeeded({
 } = {}) {
   if (isRecursionGuarded(env)) {
     return { spawned: false, reason: 'recursion-guard' };
+  }
+
+  if (isPrivateWorkspace(cwd, { env }).isPrivate) {
+    return { spawned: false, reason: 'private-workspace' };
   }
 
   const config = resolveWorkerConfig({ env, configOverride });

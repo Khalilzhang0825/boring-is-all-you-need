@@ -574,7 +574,7 @@ test('H13/H14/H15 PostToolUse & Stop: read tracking, syntax check, formatter, ts
   const binDir = path.join(tsProj, 'node_modules', '.bin');
   fs.mkdirSync(binDir, { recursive: true });
 
-  const prettierJs = 'const fs=require("fs");const f=process.argv[process.argv.length-1];fs.appendFileSync(f,"// formatted\\n");\n';
+  const prettierJs = 'const fs=require("fs");const f=process.argv[process.argv.length-1];if(process.argv.includes("--check")){console.log(f);process.exit(1);}if(process.argv.includes("--write")){fs.appendFileSync(f,"// formatted\\n");}\n';
   const tscJs = 'console.log("src/index.ts(1,7): error TS2322: Type string is not assignable to number.");process.exit(2);\n';
   if (process.platform === 'win32') {
     fs.writeFileSync(path.join(binDir, 'prettier-mock.js'), prettierJs, 'utf8');

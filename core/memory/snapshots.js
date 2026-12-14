@@ -47,7 +47,7 @@ function resolveSnapshotScopeDir({ scope = 'user', projectHash = '', cwd = proce
       scope: 'all',
       projectHash: projCtx.projectHash,
       baseDir: userCtx.baseDir,
-      snapshotsRoot: userCtx.snapshotsRoot,
+      snapshotsRoot: path.join(userCtx.baseDir, 'snapshots-all', projCtx.projectHash),
       targets: userCtx.targets,
       userCtx,
       projCtx,
@@ -199,10 +199,16 @@ function listMemorySnapshots({ scope = 'user', projectHash = '', cwd = process.c
     if (!fs.existsSync(manifestPath)) continue;
     const parsed = tryParseJson(fs.readFileSync(manifestPath, 'utf8'));
     if (!parsed.ok || !parsed.value || typeof parsed.value !== 'object') continue;
+    const manifestScope = parsed.value.scope || ctx.scope;
+    const manifestProjectHash = parsed.value.projectHash || null;
+    if (manifestScope !== ctx.scope) continue;
+    if ((ctx.scope === 'project' || ctx.scope === 'all') && manifestProjectHash !== ctx.projectHash) {
+      continue;
+    }
     snapshots.push({
       snapshotId: parsed.value.snapshotId || entry.name,
-      scope: parsed.value.scope || ctx.scope,
-      projectHash: parsed.value.projectHash || ctx.projectHash,
+      scope: manifestScope,
+      projectHash: manifestProjectHash,
       reason: parsed.value.reason || '',
       createdAt: parsed.value.createdAt || '',
       fileCount: Array.isArray(parsed.value.files) ? parsed.value.files.length : 0,
@@ -269,13 +275,23 @@ function rollbackMemorySnapshot(snapshotId = 'latest', {
     }
   };
 
-  if (manifest.scope === 'all') {
+  if (ctx.scope === 'user') {
+    const userTargets = manifest.scope === 'all' ? (manifest.userTargets || ctx.targets) : (manifest.targets || ctx.targets);
+    const userFiles = manifest.scope === 'all' ? (manifest.userFiles || []) : (manifest.files || []);
+    const prefix = manifest.scope === 'all' ? 'user' : '';
+    restoreScopeTargets(ctx.baseDir, userTargets, userFiles, prefix);
+  } else if (ctx.scope === 'all' && manifest.scope === 'all') {
+    if (manifest.projectHash && manifest.projectHash !== ctx.projectHash) {
+      return { ok: false, error: `Snapshot ${targetSnap.snapshotId} belongs to a different project (${manifest.projectHash})` };
+    }
     const userCtx = resolveSnapshotScopeDir({ scope: 'user', env });
-    const projHash = manifest.projectHash || ctx.projectHash || resolveProjectIdentity(cwd).projectHash;
-    const projCtx = resolveSnapshotScopeDir({ scope: 'project', projectHash: projHash, cwd, env });
+    const projCtx = resolveSnapshotScopeDir({ scope: 'project', projectHash: ctx.projectHash, cwd, env });
     restoreScopeTargets(userCtx.baseDir, manifest.userTargets || userCtx.targets, manifest.userFiles || [], 'user');
     restoreScopeTargets(projCtx.baseDir, manifest.projectTargets || projCtx.targets, manifest.projectFiles || [], 'project');
   } else {
+    if (ctx.scope === 'project' && manifest.projectHash && manifest.projectHash !== ctx.projectHash) {
+      return { ok: false, error: `Snapshot ${targetSnap.snapshotId} belongs to a different project (${manifest.projectHash})` };
+    }
     restoreScopeTargets(ctx.baseDir, manifest.targets || ctx.targets, manifest.files || [], '');
   }
 

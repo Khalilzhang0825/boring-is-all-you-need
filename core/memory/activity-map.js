@@ -10,8 +10,8 @@ const {
   atomicWriteFile,
   tryParseJson,
 } = require('./paths');
-const { redactAndTruncate } = require('./secrets');
-const { isPrivateWorkspace } = require('./private-workspace');
+const { redactPotentialSecrets, redactAndTruncate } = require('./secrets');
+const { isPrivateWorkspace, resolveStoredProjectRoot } = require('./private-workspace');
 const {
   getUserMemoryDir,
   getProjectMemoryDir,
@@ -250,10 +250,11 @@ function discoverHistoricalProjects({ env = process.env } = {}) {
       const entries = listMemoryEntries({ projectHash: hash, scope: 'project', status: 'active', env });
       if (entries.length === 0) continue;
       const latest = entries[0];
+      const storedRoot = resolveStoredProjectRoot(hash, env);
       discovered.set(hash, {
         projectHash: hash,
-        projectName: latest.projectName || hash,
-        projectRoot: '',
+        projectName: latest.projectName || (storedRoot ? path.basename(storedRoot) : hash),
+        projectRoot: storedRoot,
         lastActiveAt: latest.updatedAt || latest.createdAt || new Date().toISOString(),
         focus: redactAndTruncate(latest.title || 'Historical project memory', 120),
       });
@@ -354,11 +355,28 @@ function renderSummarySections(sections) {
   return blocks.join('\n\n');
 }
 
+function extractPinnedSummaryLines(env = process.env) {
+  const summaryPath = getMemorySummaryPath(env);
+  if (!fs.existsSync(summaryPath)) return [];
+  const raw = fs.readFileSync(summaryPath, 'utf8');
+  const lines = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    // Preserve hand-edited pinned lines (`<!-- pinned -->`) that aren't already generated `[mem:...]` bullets
+    if (/<!--\s*pinned\s*-->/i.test(trimmed) && !/^-\s*\[mem:[^\]]+\]/.test(trimmed)) {
+      lines.push(redactPotentialSecrets(trimmed));
+    }
+  }
+  return lines;
+}
+
 function buildMemorySummary({
   cwd = process.cwd(),
   targetHost = 'claude',
   maxChars = USER_MEMORY_MAX_CHARS,
   persist = false,
+  preserveSummaryPinnedLines = persist,
   env = process.env,
 } = {}) {
   const cap = Number.isFinite(maxChars) && maxChars > 0 ? Math.min(maxChars, USER_MEMORY_MAX_CHARS) : USER_MEMORY_MAX_CHARS;
@@ -387,6 +405,13 @@ function buildMemorySummary({
   );
 
   const prefLines = prefEntries.map((e) => formatMemoryBullet(e, 140));
+  if (preserveSummaryPinnedLines) {
+    for (const pinnedLine of extractPinnedSummaryLines(env)) {
+      if (!prefLines.includes(pinnedLine)) {
+        prefLines.push(pinnedLine);
+      }
+    }
+  }
   for (const ov of repoOverrides) {
     prefLines.push(`- [precedence] Current workspace uses \`${ov.winner}\` (${ov.winnerTier}) overriding global \`${ov.topic}\` preference.`);
   }
@@ -439,6 +464,7 @@ function buildMemorySummary({
     ...tipEntries.map((e) => e.id),
   ];
 
+  text = redactPotentialSecrets(text);
   if (persist && text) {
     atomicWriteFile(getMemorySummaryPath(env), `${text}\n`);
   }
@@ -489,7 +515,8 @@ function queryCrossProjectMemory(query = '', {
         if (!item.isDirectory()) continue;
         const hash = item.name;
         if (!projectMap.has(hash)) {
-          projectMap.set(hash, { projectHash: hash, projectName: hash, projectRoot: '' });
+          const storedRoot = resolveStoredProjectRoot(hash, env);
+          projectMap.set(hash, { projectHash: hash, projectName: storedRoot ? path.basename(storedRoot) : hash, projectRoot: storedRoot });
         }
       }
     }

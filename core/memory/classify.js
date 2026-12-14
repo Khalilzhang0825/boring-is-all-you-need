@@ -8,7 +8,7 @@ const {
   resolveProjectIdentity,
   tryParseJson,
 } = require('./paths');
-const { isPrivateWorkspace } = require('./private-workspace');
+const { isPrivateWorkspace, resolveStoredProjectRoot } = require('./private-workspace');
 const {
   listMemoryEntries,
   getProjectEntriesDir,
@@ -300,7 +300,14 @@ function detectRepoTruth(projectRoot) {
 
 function collectTopicCandidates(tier, items) {
   const byTopic = new Map();
-  for (const item of items) {
+  // Prioritize Pinned Memory ahead of non-pinned entries (e.g. distill or codex-import) within the same tier
+  const ordered = Array.isArray(items)
+    ? [
+        ...items.filter((it) => it && typeof it === 'object' && it.pinned),
+        ...items.filter((it) => !(it && typeof it === 'object' && it.pinned)),
+      ]
+    : [];
+  for (const item of ordered) {
     const text = typeof item === 'string'
       ? item
       : [item.title || '', item.body || '', item.text || ''].join('\n');
@@ -464,7 +471,8 @@ function detectPromotionCandidates({ env = process.env, minProjects = 2 } = {}) 
     if (!item.isDirectory()) continue;
     const projectHash = item.name;
     // Never leak Private Workspace patterns into cross-project promotion suggestions
-    if (isPrivateWorkspace('', { env, projectHash }).isPrivate) {
+    const storedRoot = resolveStoredProjectRoot(projectHash, env);
+    if (isPrivateWorkspace(storedRoot, { env, projectHash }).isPrivate) {
       continue;
     }
     const entriesDir = getProjectEntriesDir(projectHash, env);

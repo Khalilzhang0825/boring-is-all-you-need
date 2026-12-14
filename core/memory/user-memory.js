@@ -10,6 +10,7 @@ const {
   atomicWriteFile,
   sanitizeId,
   slugify,
+  tryParseJson,
   parseFrontmatter,
   formatFrontmatter,
 } = require('./paths');
@@ -36,6 +37,33 @@ function getProjectEntriesDir(projectHash, env = process.env) {
 
 function getProjectDigestsDir(projectHash, env = process.env) {
   return path.join(getProjectMemoryDir(projectHash, env), 'digests');
+}
+
+function getProjectMetaPath(projectHash, env = process.env) {
+  return path.join(getProjectMemoryDir(projectHash, env), 'project-meta.json');
+}
+
+function recordProjectMeta(identity, env = process.env) {
+  if (!identity || !identity.projectHash || !identity.projectRoot) return null;
+  const metaPath = getProjectMetaPath(identity.projectHash, env);
+  const payload = {
+    version: 1,
+    projectHash: identity.projectHash,
+    projectName: identity.projectName || path.basename(identity.projectRoot),
+    projectRoot: identity.projectRoot,
+    updatedAt: new Date().toISOString(),
+  };
+  atomicWriteFile(metaPath, `${JSON.stringify(payload, null, 2)}\n`);
+  return payload;
+}
+
+function readProjectMeta(projectHash, env = process.env) {
+  if (!projectHash) return null;
+  const metaPath = getProjectMetaPath(projectHash, env);
+  if (!fs.existsSync(metaPath)) return null;
+  const parsed = tryParseJson(fs.readFileSync(metaPath, 'utf8'));
+  if (!parsed.ok || !parsed.value || typeof parsed.value !== 'object') return null;
+  return parsed.value;
 }
 
 function getLegacyProjectVaultDir(projectHash, env = process.env) {
@@ -66,7 +94,7 @@ function parseEntryFile(filePath, { defaultScope = 'project', legacy = false, de
     sourceHost: String(data.sourceHost || 'unknown'),
     targetHosts: Array.isArray(data.targetHosts) && data.targetHosts.length > 0 ? data.targetHosts.map(String) : ['all'],
     status: String(data.status || 'active'),
-    pinned: Boolean(data.pinned),
+    pinned: Boolean(data.pinned) || (Array.isArray(data.tags) && data.tags.some((t) => String(t).toLowerCase() === 'pinned')),
     source: String(data.source || (legacy ? 'legacy-vault' : 'explicit')),
     origin: data.origin ? String(data.origin) : '',
     readOnlyRef: Boolean(data.readOnlyRef),
@@ -177,13 +205,39 @@ function rememberMemory(input, { cwd = process.cwd(), env = process.env } = {}) 
     ? parseEntryFile(filePath, { defaultScope: scope })
     : null;
 
+  const effectiveSource = String(opts.source || 'explicit');
+  const isExplicitSource = effectiveSource === 'explicit' || effectiveSource === 'user';
   const isPinned = opts.pinned !== undefined
     ? Boolean(opts.pinned)
-    : (opts.source !== 'distill');
+    : isExplicitSource;
 
-  // If this is an explicit memory with a conflict topic, supersede contradicting active entries in the same scope.
+  // Non-explicit sources (distill, codex-import, etc.) must NEVER overwrite or archive existing Pinned Memory.
+  if (!isExplicitSource && opts.allowPinnedOverride !== true) {
+    if (existing && existing.pinned) {
+      return { ...existing, protectedPinned: true };
+    }
+    const normTitle = safeTitle.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ').trim();
+    if (normTitle) {
+      const activeInScope = listMemoryEntries({
+        cwd,
+        scope,
+        status: 'active',
+        includeLegacyVault: true,
+        includeDigests: false,
+        env,
+      });
+      const pinnedCollision = activeInScope.find(
+        (e) => e.pinned && e.title.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ').trim() === normTitle
+      );
+      if (pinnedCollision) {
+        return { ...pinnedCollision, protectedPinned: true };
+      }
+    }
+  }
+
+  // Only explicit user-authored writes may auto-supersede contradicting active entries in the same scope.
   const supersededIds = Array.isArray(opts.supersedes) ? opts.supersedes.map(String) : [];
-  if (opts.source !== 'distill' && resolvedConflictKey && conflictSignals.length > 0) {
+  if (isExplicitSource && resolvedConflictKey && conflictSignals.length > 0) {
     const newValue = conflictSignals.find((s) => s.topic === resolvedConflictKey)?.value || '';
     const activeInScope = listMemoryEntries({
       cwd,
@@ -240,6 +294,9 @@ function rememberMemory(input, { cwd = process.cwd(), env = process.env } = {}) 
   };
 
   atomicWriteFile(filePath, serializeEntry(meta, safeBody));
+  if (scope === 'project') {
+    recordProjectMeta(identity, env);
+  }
   return {
     ...meta,
     supersedes: supersededIds,
@@ -513,6 +570,7 @@ function initTwoTierStorage({ cwd = process.cwd(), env = process.env } = {}) {
   for (const dir of dirs) {
     ensureDir(dir);
   }
+  recordProjectMeta(identity, env);
   return {
     dataDir,
     userMemoryDir: getUserMemoryDir(env),
@@ -527,6 +585,9 @@ module.exports = {
   getProjectMemoryDir,
   getProjectEntriesDir,
   getProjectDigestsDir,
+  getProjectMetaPath,
+  recordProjectMeta,
+  readProjectMeta,
   parseEntryFile,
   serializeEntry,
   rememberMemory,

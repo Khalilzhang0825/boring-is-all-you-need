@@ -258,6 +258,58 @@ function redactSecretsInValue(value, seen = new WeakSet()) {
   return out;
 }
 
+function findSecretsInValue(value, seen = new WeakSet()) {
+  const findings = [];
+  function walk(node) {
+    if (typeof node === 'string') {
+      if (node.length > 0) {
+        findings.push(...findPotentialSecrets(node));
+      }
+      return;
+    }
+    if (!node || typeof node !== 'object') {
+      return;
+    }
+    if (seen.has(node)) {
+      return;
+    }
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        walk(item);
+      }
+      return;
+    }
+    for (const val of Object.values(node)) {
+      walk(val);
+    }
+  }
+  walk(value);
+  return findings;
+}
+
+function hasRedactedSecretMarkerInValue(value, seen = new WeakSet()) {
+  if (typeof value === 'string') {
+    return hasRedactedSecretMarker(value);
+  }
+  if (!value || typeof value !== 'object') {
+    return false;
+  }
+  if (seen.has(value)) {
+    return false;
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.some((item) => hasRedactedSecretMarkerInValue(item, seen));
+  }
+  for (const val of Object.values(value)) {
+    if (hasRedactedSecretMarkerInValue(val, seen)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasRedactedSecretMarker(text) {
   return REDACTED_MARKER_RE.test(String(text || ''));
 }
@@ -276,8 +328,10 @@ function redactAndTruncate(text, maxChars = 0, suffix = '...') {
 
 module.exports = {
   findPotentialSecrets,
+  findSecretsInValue,
   redactPotentialSecrets,
   redactSecretsInValue,
   hasRedactedSecretMarker,
+  hasRedactedSecretMarkerInValue,
   redactAndTruncate,
 };

@@ -14,7 +14,13 @@ const { redactPotentialSecrets } = require('./secrets');
 const { listInstincts } = require('./instincts');
 const { vaultSearch, vaultRead } = require('./vault');
 const { buildMemorySummary, USER_MEMORY_MAX_CHARS } = require('./activity-map');
-const { wrapReadOnlyMemory, recordRecallReceipt } = require('./recall');
+const { recordProjectMeta } = require('./user-memory');
+const {
+  READONLY_MEMORY_BEGIN,
+  READONLY_MEMORY_END,
+  wrapReadOnlyMemory,
+  recordRecallReceipt,
+} = require('./recall');
 
 const DEFAULT_SESSION_MAX_CHARS = 8000;
 const TRUNCATION_MARKER = '\n...[truncated]';
@@ -403,6 +409,7 @@ function saveSessionSnapshot({
 
   atomicWriteFile(savedPath, content);
   atomicWriteFile(historyPath, content);
+  recordProjectMeta(identity, env);
   pruneOldSnapshots(sessionsDir, 30);
 
   const statusStaleWarning = checkStatusStaleness(identity.projectRoot, modifiedFiles);
@@ -475,6 +482,27 @@ function truncateToFit(text, maxLen) {
     return safeSlice(str, maxLen);
   }
   return `${safeSlice(str, maxLen - TRUNCATION_MARKER.length).trimEnd()}${TRUNCATION_MARKER}`;
+}
+
+function truncateSectionBodyPreservingBoundary(rawText, availBodyChars) {
+  const text = String(rawText || '').trim();
+  if (availBodyChars <= 0) return '';
+  const beginIdx = text.indexOf(READONLY_MEMORY_BEGIN);
+  const endIdx = text.lastIndexOf(READONLY_MEMORY_END);
+  if (beginIdx !== -1 && endIdx > beginIdx) {
+    const closingSuffix = `${TRUNCATION_MARKER}\n${READONLY_MEMORY_END}`;
+    const room = availBodyChars - closingSuffix.length;
+    const minRequired = beginIdx + READONLY_MEMORY_BEGIN.length + 10;
+    if (room < minRequired) {
+      return '';
+    }
+    const headAndBody = text.slice(0, endIdx).trimEnd();
+    const trimmed = `${safeSlice(headAndBody, room).trimEnd()}${closingSuffix}`;
+    return trimmed.length <= availBodyChars ? trimmed : '';
+  }
+  const room = availBodyChars - TRUNCATION_MARKER.length;
+  if (room < 20) return '';
+  return `${safeSlice(text, room).trimEnd()}${TRUNCATION_MARKER}`;
 }
 
 function wrapPriorSession(rawSummary) {
@@ -617,9 +645,8 @@ function fitFinalContextOutput({
         usedChars += sep + blockText.length;
         blockCount += 1;
       } else if (sec.allowTruncate) {
-        const room = avail - prefix.length - TRUNCATION_MARKER.length;
-        if (room >= 20) {
-          const trimmed = `${safeSlice(sec.items[0], room).trimEnd()}${TRUNCATION_MARKER}`;
+        const trimmed = truncateSectionBodyPreservingBoundary(sec.items[0], avail - prefix.length);
+        if (trimmed) {
           const blockText = `${prefix}${trimmed}`;
           selectedSections.push({ id: sec.id, renderOrder: sec.renderOrder, _idx: sec._idx, text: blockText });
           usedChars += sep + blockText.length;
@@ -638,9 +665,8 @@ function fitFinalContextOutput({
       usedChars += sep + fullBlock.length;
       blockCount += 1;
     } else if (sec.allowTruncate) {
-      const room = avail - prefix.length - TRUNCATION_MARKER.length;
-      if (room >= 20) {
-        const trimmed = `${safeSlice(sec.content, room).trimEnd()}${TRUNCATION_MARKER}`;
+      const trimmed = truncateSectionBodyPreservingBoundary(sec.content, avail - prefix.length);
+      if (trimmed) {
         const blockText = `${prefix}${trimmed}`;
         selectedSections.push({ id: sec.id, renderOrder: sec.renderOrder, _idx: sec._idx, text: blockText });
         usedChars += sep + blockText.length;

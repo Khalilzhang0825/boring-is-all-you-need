@@ -965,7 +965,7 @@ function handlePostToolUse(event, options = {}) {
 }
 
 /**
- * H04: Save session snapshot on PreCompact.
+ * H04: Save pre-compact session checkpoint on PreCompact.
  */
 function handlePreCompact(event, options = {}) {
   const env = options.env || process.env;
@@ -1003,7 +1003,7 @@ function handlePreCompact(event, options = {}) {
 }
 
 /**
- * H05 + H20 + H22: Stop snapshot, heuristic observation evaluation, and macOS notification.
+ * H05 + H20 + H22: Stop session checkpoint, activity map refresh, heuristic observations, and macOS notification.
  */
 function handleStop(event, options = {}) {
   const env = options.env || process.env;
@@ -1030,6 +1030,8 @@ function handleStop(event, options = {}) {
 
   const modifiedFiles = (snap && snap.modifiedFiles) || (options.state && options.state.sessionEditedFiles) || [];
   const recentMessages = (snap && snap.recentUserMessages) || [];
+  const isPrivate = typeof memory.isPrivateWorkspace === 'function'
+    && Boolean(memory.isPrivateWorkspace(cwd, { env }).isPrivate);
 
   if (typeof memory.refreshActivityMap === 'function') {
     memory.refreshActivityMap({
@@ -1042,7 +1044,7 @@ function handleStop(event, options = {}) {
     });
   }
 
-  if (typeof memory.recordCompletedSession === 'function') {
+  if (!isPrivate && typeof memory.recordCompletedSession === 'function') {
     memory.recordCompletedSession({
       cwd,
       sessionId,
@@ -1080,8 +1082,8 @@ function handleStop(event, options = {}) {
     });
   }
 
-  // Optional background async Distillation Worker (default OFF; detached & non-blocking).
-  if (typeof memory.spawnDistillWorkerIfNeeded === 'function') {
+  // Optional background async Distillation Worker (default OFF; detached & non-blocking; never runs on Private Workspaces).
+  if (!isPrivate && typeof memory.spawnDistillWorkerIfNeeded === 'function') {
     try {
       memory.spawnDistillWorkerIfNeeded({
         cwd,
@@ -1102,7 +1104,7 @@ function handleStop(event, options = {}) {
 }
 
 /**
- * H06: Record SessionEnd marker and clean up transient buffers while keeping snapshots.
+ * H06: Record SessionEnd marker and clean up transient buffers while preserving session records.
  */
 function handleSessionEnd(event, options = {}) {
   const env = options.env || process.env;

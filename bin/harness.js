@@ -449,7 +449,7 @@ function handleMemoryCommand(positionals, opts, env) {
       } else if (res.dryRun) {
         console.log(`Distillation dry-run valid: digests=${res.planned.digests}, user=${res.planned.userMemories}, project=${res.planned.projectMemories}`);
       } else {
-        console.log(`Distillation applied (digests=${res.applied.digests.length}, user=${res.applied.userMemories.length}, project=${res.applied.projectMemories.length}, pendingSessions=0)`);
+        console.log(`Distillation applied (digests=${res.applied.digests.length}, user=${res.applied.userMemories.length}, project=${res.applied.projectMemories.length}, pendingSessions=${res.pendingSessions})`);
       }
       if (!res.ok) process.exitCode = 1;
       return;

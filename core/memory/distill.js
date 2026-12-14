@@ -12,13 +12,15 @@ const {
   tryParseJson,
 } = require('./paths');
 const {
-  findPotentialSecrets,
+  findSecretsInValue,
+  redactPotentialSecrets,
   redactAndTruncate,
 } = require('./secrets');
 const { isPrivateWorkspace } = require('./private-workspace');
 const {
   getUserMemoryDir,
   getProjectDigestsDir,
+  recordProjectMeta,
   rememberMemory,
   listMemoryEntries,
   serializeEntry,
@@ -60,11 +62,23 @@ function defaultDistillState() {
     version: 1,
     pendingSessions: 0,
     pendingSessionList: [],
+    processedSessionFiles: [],
     lastDistilledAt: null,
     lastReminderAt: null,
     lastRemindedCount: 0,
     updatedAt: null,
   };
+}
+
+function makePendingSessionKey(projectHash, sessionId) {
+  return `${String(projectHash || '')}::${String(sessionId || '')}`;
+}
+
+function normalizeTitleKey(title) {
+  return String(title || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ')
+    .trim();
 }
 
 function loadDistillState({ env = process.env } = {}) {
@@ -80,12 +94,16 @@ function loadDistillState({ env = process.env } = {}) {
   const list = Array.isArray(raw.pendingSessionList)
     ? raw.pendingSessionList.filter((s) => s && typeof s === 'object')
     : [];
+  const processedFiles = Array.isArray(raw.processedSessionFiles)
+    ? raw.processedSessionFiles.map(String).filter(Boolean)
+    : [];
   return {
     version: 1,
     pendingSessions: Number.isFinite(raw.pendingSessions) && raw.pendingSessions >= 0
       ? raw.pendingSessions
       : list.length,
     pendingSessionList: list,
+    processedSessionFiles: processedFiles,
     lastDistilledAt: typeof raw.lastDistilledAt === 'string' ? raw.lastDistilledAt : null,
     lastReminderAt: typeof raw.lastReminderAt === 'string' ? raw.lastReminderAt : null,
     lastRemindedCount: Number.isFinite(raw.lastRemindedCount) ? raw.lastRemindedCount : 0,
@@ -162,6 +180,7 @@ function recordCompletedSession({
     sessionId: sid,
     projectHash: identity.projectHash,
     projectName: identity.projectName,
+    projectRoot: identity.projectRoot,
     host: String(host || 'unknown'),
     timestamp: timestamp || new Date().toISOString(),
     modifiedFiles: (Array.isArray(modifiedFiles) ? modifiedFiles : []).slice(0, 15).map(String),
@@ -244,15 +263,69 @@ function readRedactedProjectObservations(projectHash, env, limit = 20) {
 function packageDistillationInput({
   cwd = process.cwd(),
   maxSessions = 10,
+  includeSnapshotFiles = false,
   env = process.env,
 } = {}) {
   const identity = resolveProjectIdentity(cwd);
+  if (isPrivateWorkspace(cwd, { env, projectHash: identity.projectHash }).isPrivate) {
+    return {
+      schemaVersion: DISTILL_SCHEMA_VERSION,
+      generatedAt: new Date().toISOString(),
+      skipped: true,
+      reason: 'private-workspace',
+      project: {
+        projectHash: identity.projectHash,
+        projectName: identity.projectName,
+        projectRoot: identity.projectRoot,
+      },
+      pendingSessions: 0,
+      sessions: [],
+      packagedSessions: [],
+      packagedSnapshotFiles: [],
+      snapshotSessions: [],
+      observations: [],
+      pinnedMemories: [],
+      currentSummary: { text: '', charCount: 0, maxChars: USER_MEMORY_MAX_CHARS },
+      limits: { userSummaryMaxChars: USER_MEMORY_MAX_CHARS },
+    };
+  }
+
   const state = loadDistillState({ env });
   const cap = Number.isFinite(maxSessions) && maxSessions > 0 ? maxSessions : 10;
 
   const sessions = state.pendingSessionList
-    .filter((s) => !isPrivateWorkspace('', { env, projectHash: s.projectHash }).isPrivate)
+    .filter((s) => !isPrivateWorkspace(s.projectRoot || '', { env, projectHash: s.projectHash }).isPrivate)
     .slice(-cap);
+  const packagedSessions = sessions.map((s) => ({
+    projectHash: s.projectHash,
+    sessionId: s.sessionId,
+  }));
+
+  const snapshotSessions = [];
+  const packagedSnapshotFiles = [];
+  if (includeSnapshotFiles) {
+    const processedSet = new Set(state.processedSessionFiles || []);
+    const sessionsDir = path.join(resolveDataDir(env), 'sessions', identity.projectHash);
+    if (fs.existsSync(sessionsDir)) {
+      const files = fs.readdirSync(sessionsDir, { withFileTypes: true })
+        .filter((e) => e.isFile() && e.name.endsWith('.md') && e.name !== 'latest-session.md')
+        .map((e) => e.name)
+        .sort();
+      for (const name of files) {
+        const fileKey = `${identity.projectHash}:${name}`;
+        if (processedSet.has(fileKey) || processedSet.has(name)) continue;
+        const fullPath = path.join(sessionsDir, name);
+        const raw = fs.readFileSync(fullPath, 'utf8');
+        snapshotSessions.push({
+          id: name,
+          fileKey,
+          filePath: fullPath,
+          content: redactPotentialSecrets(raw).slice(0, 4000),
+        });
+        packagedSnapshotFiles.push(fileKey);
+      }
+    }
+  }
 
   const observations = readRedactedProjectObservations(identity.projectHash, env, 20);
   const activeUser = listMemoryEntries({ cwd, scope: 'user', status: 'active', env });
@@ -280,6 +353,9 @@ function packageDistillationInput({
     },
     pendingSessions: state.pendingSessions,
     sessions,
+    packagedSessions,
+    snapshotSessions: snapshotSessions.slice(-cap),
+    packagedSnapshotFiles: packagedSnapshotFiles.slice(-cap),
     observations,
     pinnedMemories,
     currentSummary: {
@@ -293,19 +369,70 @@ function packageDistillationInput({
   };
 }
 
-function collectRawStringsFromPayload(payload) {
-  const texts = [];
-  for (const key of ['sessionDigests', 'userMemoryUpdates', 'projectMemoryUpdates', 'rsiCandidates']) {
-    const arr = Array.isArray(payload[key]) ? payload[key] : [];
-    for (const item of arr) {
-      if (!item || typeof item !== 'object') continue;
-      if (typeof item.title === 'string') texts.push(item.title);
-      if (typeof item.body === 'string') texts.push(item.body);
-      if (typeof item.text === 'string') texts.push(item.text);
-      if (typeof item.summary === 'string') texts.push(item.summary);
+function parseSummaryUpdates(memorySummary) {
+  const updates = [];
+  if (typeof memorySummary === 'string') {
+    let category = 'preference';
+    for (const rawLine of memorySummary.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (/^#{1,3}\s+/.test(line)) {
+        const lower = line.toLowerCase();
+        if (lower.includes('profile')) category = 'profile';
+        else if (lower.includes('tip')) category = 'tip';
+        else category = 'preference';
+        continue;
+      }
+      const cleaned = line.replace(/^[-*+]\s+/, '').trim();
+      if (!cleaned) continue;
+      updates.push({
+        title: cleaned.slice(0, 64),
+        body: cleaned,
+        scope: 'user',
+        category,
+        tags: ['distill-summary'],
+      });
     }
+    return updates;
   }
-  return texts.join('\n');
+  if (memorySummary && typeof memorySummary === 'object' && !Array.isArray(memorySummary)) {
+    const pushArr = (arr, category) => {
+      if (!Array.isArray(arr)) return;
+      for (const item of arr) {
+        const text = String(item || '').trim();
+        if (!text) continue;
+        updates.push({
+          title: text.slice(0, 64),
+          body: text,
+          scope: 'user',
+          category,
+          tags: ['distill-summary'],
+        });
+      }
+    };
+    pushArr(memorySummary.userProfile, 'profile');
+    pushArr(memorySummary.userPreferences, 'preference');
+    pushArr(memorySummary.generalTips, 'tip');
+  }
+  return updates;
+}
+
+function formatDigestItem(d) {
+  if (!d || typeof d !== 'object') return null;
+  const baseBody = String(d.body || d.summary || d.intent || d.text || '').trim();
+  if (!baseBody) return null;
+  const outcomes = Array.isArray(d.outcomes) ? d.outcomes.map(String).filter(Boolean) : [];
+  const lessons = Array.isArray(d.lessons) ? d.lessons.map(String).filter(Boolean) : [];
+  const body = [
+    baseBody,
+    ...(outcomes.length > 0 ? ['', '### Outcomes', ...outcomes.map((o) => `- ${o}`)] : []),
+    ...(lessons.length > 0 ? ['', '### Lessons', ...lessons.map((l) => `- ${l}`)] : []),
+  ].join('\n');
+  return {
+    ...d,
+    title: String(d.title || 'Session Digest').trim(),
+    body,
+  };
 }
 
 function normalizeDistillItems(items, defaultScope) {
@@ -339,34 +466,60 @@ function validateDistillationOutput(payload, {
   const warnings = [];
 
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-    return { ok: false, errors: ['Distillation payload must be a JSON object'], warnings, secretFindings: [], protectedPinnedIds: [], normalized: null };
+    return { ok: false, errors: ['Distillation payload must be a JSON object'], warnings, secretFindings: [], protectedPinnedIds: [], pinnedBlockedCount: 0, normalized: null };
   }
 
-  for (const field of ['sessionDigests', 'userMemoryUpdates', 'projectMemoryUpdates', 'rsiCandidates']) {
+  for (const field of ['sessionDigests', 'userMemoryUpdates', 'projectMemoryUpdates', 'userMemory', 'projectMemory', 'rsiCandidates']) {
     if (payload[field] !== undefined && !Array.isArray(payload[field])) {
       errors.push(`Field "${field}" must be an array when provided`);
     }
   }
+  if (
+    payload.sessionDigest !== undefined &&
+    (!payload.sessionDigest || typeof payload.sessionDigest !== 'object' || Array.isArray(payload.sessionDigest))
+  ) {
+    errors.push('Field "sessionDigest" must be an object when provided');
+  }
+  if (
+    payload.memorySummary !== undefined &&
+    typeof payload.memorySummary !== 'string' &&
+    (!payload.memorySummary || typeof payload.memorySummary !== 'object' || Array.isArray(payload.memorySummary))
+  ) {
+    errors.push('Field "memorySummary" must be a string or object when provided');
+  }
   if (errors.length > 0) {
-    return { ok: false, errors, warnings, secretFindings: [], protectedPinnedIds: [], normalized: null };
+    return { ok: false, errors, warnings, secretFindings: [], protectedPinnedIds: [], pinnedBlockedCount: 0, normalized: null };
   }
 
-  const secretFindings = findPotentialSecrets(collectRawStringsFromPayload(payload));
+  // Scan ALL raw unescaped string leaf values in the entire payload (no JSON.stringify escaping!).
+  const secretFindings = findSecretsInValue(payload);
   if (secretFindings.length > 0) {
     if (rejectSecrets) {
       errors.push(`Unredacted secret detected in distillation output (${secretFindings.map((f) => f.kind).join(', ')})`);
-      return { ok: false, errors, warnings, secretFindings, protectedPinnedIds: [], normalized: null };
+      return { ok: false, errors, warnings, secretFindings, protectedPinnedIds: [], pinnedBlockedCount: 0, normalized: null };
     }
     warnings.push(`Redacted ${secretFindings.length} potential secret(s) before disk write`);
   }
 
-  const digests = normalizeDistillItems(payload.sessionDigests || [], 'project').map((d) => ({
+  const rawDigestInputs = [
+    ...(payload.sessionDigest ? [formatDigestItem(payload.sessionDigest)] : []),
+    ...((payload.sessionDigests || []).map(formatDigestItem)),
+  ].filter(Boolean);
+  const digests = normalizeDistillItems(rawDigestInputs, 'project').map((d) => ({
     ...d,
     kind: 'session-digest',
     category: 'digest',
   }));
-  const rawUserUpdates = normalizeDistillItems(payload.userMemoryUpdates || [], 'user');
-  const rawProjectUpdates = normalizeDistillItems(payload.projectMemoryUpdates || [], 'project');
+
+  const summaryUserItems = payload.memorySummary !== undefined ? parseSummaryUpdates(payload.memorySummary) : [];
+  const rawUserUpdates = normalizeDistillItems(
+    [...(payload.userMemoryUpdates || []), ...(payload.userMemory || []), ...summaryUserItems],
+    'user'
+  );
+  const rawProjectUpdates = normalizeDistillItems(
+    [...(payload.projectMemoryUpdates || []), ...(payload.projectMemory || [])],
+    'project'
+  );
 
   // Re-route any auto-scoped entries via 3-step classifier
   const userUpdates = [];
@@ -383,9 +536,9 @@ function validateDistillationOutput(payload, {
     }
   }
 
-  // Enforce Pinned Memory protection against existing active pinned entries
-  const existingUser = listMemoryEntries({ cwd, scope: 'user', status: 'active', env });
-  const existingProject = listMemoryEntries({ cwd, scope: 'project', status: 'active', env });
+  // Enforce Pinned Memory protection against existing active pinned entries (by ID OR normalized title)
+  const existingUser = listMemoryEntries({ cwd, scope: 'user', status: 'active', includeLegacyVault: true, env });
+  const existingProject = listMemoryEntries({ cwd, scope: 'project', status: 'active', includeLegacyVault: true, env });
   const userPinnedCheck = enforcePinnedProtection(existingUser, userUpdates);
   const projPinnedCheck = enforcePinnedProtection(existingProject, projectUpdates);
 
@@ -394,13 +547,43 @@ function validateDistillationOutput(payload, {
     ...projPinnedCheck.protectedIds,
   ]));
 
-  const existingPinnedSet = new Set(
+  const existingPinnedIds = new Set(
     [...existingUser, ...existingProject].filter((e) => e.pinned).map((e) => e.id)
   );
-  const safeUserUpdates = userUpdates.filter((u) => !u.id || !existingPinnedSet.has(u.id));
-  const safeProjectUpdates = projectUpdates.filter((p) => !p.id || !existingPinnedSet.has(p.id));
+  const existingPinnedTitleKeys = new Set(
+    [...existingUser, ...existingProject].filter((e) => e.pinned).map((e) => normalizeTitleKey(e.title)).filter(Boolean)
+  );
+  const existingUserBodyKeys = new Set(
+    existingUser.map((e) => `${normalizeTitleKey(e.title)}::${String(e.body || '').trim().toLowerCase()}`)
+  );
+  const existingProjBodyKeys = new Set(
+    existingProject.map((e) => `${normalizeTitleKey(e.title)}::${String(e.body || '').trim().toLowerCase()}`)
+  );
 
-  if (safeUserUpdates.length < userUpdates.length || safeProjectUpdates.length < projectUpdates.length) {
+  let pinnedBlockedCount = 0;
+  const filterSafe = (items, existingBodyKeys) => {
+    const kept = [];
+    const batchSeen = new Set();
+    for (const item of items) {
+      const tKey = normalizeTitleKey(item.title);
+      if ((item.id && existingPinnedIds.has(item.id)) || (tKey && existingPinnedTitleKeys.has(tKey))) {
+        pinnedBlockedCount += 1;
+        continue;
+      }
+      const dedupeKey = `${tKey}::${String(item.body || '').trim().toLowerCase()}`;
+      if (existingBodyKeys.has(dedupeKey) || batchSeen.has(dedupeKey)) {
+        continue;
+      }
+      batchSeen.add(dedupeKey);
+      kept.push(item);
+    }
+    return kept;
+  };
+
+  const safeUserUpdates = filterSafe(userUpdates, existingUserBodyKeys);
+  const safeProjectUpdates = filterSafe(projectUpdates, existingProjBodyKeys);
+
+  if (pinnedBlockedCount > 0) {
     warnings.push('Skipped automatic overwrite of Pinned Memory entry');
   }
 
@@ -410,6 +593,7 @@ function validateDistillationOutput(payload, {
     warnings,
     secretFindings,
     protectedPinnedIds,
+    pinnedBlockedCount,
     normalized: {
       schemaVersion: DISTILL_SCHEMA_VERSION,
       sessionDigests: digests,
@@ -449,6 +633,7 @@ function writeSessionDigestFile(digest, { cwd, env }) {
   };
   const safeBody = redactAndTruncate(digest.body, 2000);
   atomicWriteFile(filePath, serializeEntry(meta, safeBody));
+  recordProjectMeta(identity, env);
   return { ...meta, body: safeBody, filePath };
 }
 
@@ -457,6 +642,9 @@ function applyDistillationOutput(payload, {
   source = 'host-agent',
   dryRun = false,
   rejectSecrets = false,
+  createCompositeSnapshot = false,
+  processedSessions = null,
+  processedSessionFiles = [],
   env = process.env,
 } = {}) {
   const validation = validateDistillationOutput(payload, { cwd, rejectSecrets, env });
@@ -477,6 +665,7 @@ function applyDistillationOutput(payload, {
       source,
       warnings: validation.warnings,
       protectedPinnedIds: validation.protectedPinnedIds,
+      pinnedBlockedCount: validation.pinnedBlockedCount,
       planned: {
         digests: norm.sessionDigests.length,
         userMemories: norm.userMemoryUpdates.length,
@@ -485,12 +674,17 @@ function applyDistillationOutput(payload, {
     };
   }
 
+  const identity = resolveProjectIdentity(cwd);
+
   // Always save rolling pre-write snapshots BEFORE mutating memory files!
   const snapshots = {
     user: createMemorySnapshot({ scope: 'user', cwd, reason: `distill:${source}`, env }),
     project: (norm.sessionDigests.length > 0 || norm.projectMemoryUpdates.length > 0)
       ? createMemorySnapshot({ scope: 'project', cwd, reason: `distill:${source}`, env })
       : null,
+    ...(createCompositeSnapshot
+      ? { all: createMemorySnapshot({ scope: 'all', cwd, reason: `distill:${source}`, env }) }
+      : {}),
   };
 
   const appliedDigests = [];
@@ -514,15 +708,52 @@ function applyDistillationOutput(payload, {
     ));
   }
 
-  const summary = buildMemorySummary({ cwd, persist: true, env });
+  // Refresh Recent Activity Map BEFORE persisting memory_summary.md so Activity Map is never dropped or stale.
   refreshActivityMap({ cwd, host: source, env });
+  const summary = buildMemorySummary({ cwd, persist: true, preserveSummaryPinnedLines: true, env });
 
-  // Reset pending substantive session counter after successful distillation
+  // Remove ONLY processed sessions from pendingSessionList (preserving concurrent/overflow sessions).
   const nextState = loadDistillState({ env });
-  nextState.pendingSessions = 0;
-  nextState.pendingSessionList = [];
+  const explicitProcessed = Array.isArray(processedSessions)
+    ? processedSessions
+    : (Array.isArray(payload.processedSessions) ? payload.processedSessions : null);
+
+  if (explicitProcessed !== null) {
+    const processedKeySet = new Set(
+      explicitProcessed
+        .map((item) => {
+          if (typeof item === 'string') return item;
+          if (item && typeof item === 'object') {
+            return makePendingSessionKey(item.projectHash || identity.projectHash, item.sessionId || item.id);
+          }
+          return '';
+        })
+        .filter(Boolean)
+    );
+    nextState.pendingSessionList = nextState.pendingSessionList.filter(
+      (s) => !processedKeySet.has(makePendingSessionKey(s.projectHash, s.sessionId))
+    );
+  } else {
+    // Fallback for manual CLI --apply without explicit processedSessions: remove up to default cap (10)
+    // sessions belonging to the active project so concurrent sessions from other projects or overflow survive.
+    const matchingIndices = [];
+    for (let i = 0; i < nextState.pendingSessionList.length; i += 1) {
+      if (nextState.pendingSessionList[i].projectHash === identity.projectHash) {
+        matchingIndices.push(i);
+      }
+    }
+    const removeSet = new Set(matchingIndices.slice(-10));
+    nextState.pendingSessionList = nextState.pendingSessionList.filter((_, idx) => !removeSet.has(idx));
+  }
+
+  if (Array.isArray(processedSessionFiles) && processedSessionFiles.length > 0) {
+    const mergedFiles = Array.from(new Set([...(nextState.processedSessionFiles || []), ...processedSessionFiles.map(String)]));
+    nextState.processedSessionFiles = mergedFiles.slice(-200);
+  }
+
+  nextState.pendingSessions = nextState.pendingSessionList.length;
   nextState.lastDistilledAt = new Date().toISOString();
-  nextState.lastRemindedCount = 0;
+  nextState.lastRemindedCount = nextState.pendingSessions;
   saveDistillState(nextState, { env });
 
   return {
@@ -532,6 +763,7 @@ function applyDistillationOutput(payload, {
     warnings: validation.warnings,
     secretFindings: validation.secretFindings,
     protectedPinnedIds: validation.protectedPinnedIds,
+    pinnedBlockedCount: validation.pinnedBlockedCount,
     snapshots,
     applied: {
       digests: appliedDigests,
@@ -543,7 +775,7 @@ function applyDistillationOutput(payload, {
       maxChars: summary.maxChars,
       truncated: summary.truncated,
     },
-    pendingSessions: 0,
+    pendingSessions: nextState.pendingSessions,
   };
 }
 

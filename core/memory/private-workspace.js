@@ -78,15 +78,53 @@ function hasPrivateMarkerUpwards(startDir, stopRoot) {
   }
 }
 
+function resolveStoredProjectRoot(projectHash, env = process.env) {
+  const safeHash = String(projectHash || '').trim();
+  if (!safeHash) return '';
+  const dataDir = resolveDataDir(env);
+
+  // 1. Canonical project-meta.json under <dataDir>/projects/<hash>/
+  const metaPath = path.join(dataDir, 'projects', safeHash, 'project-meta.json');
+  if (fs.existsSync(metaPath)) {
+    const parsed = tryParseJson(fs.readFileSync(metaPath, 'utf8'));
+    if (parsed.ok && parsed.value && typeof parsed.value.projectRoot === 'string' && parsed.value.projectRoot.trim()) {
+      return parsed.value.projectRoot.trim();
+    }
+  }
+
+  // 2. Fallback: latest-session.md under <dataDir>/sessions/<hash>/
+  const latestSessionPath = path.join(dataDir, 'sessions', safeHash, 'latest-session.md');
+  if (fs.existsSync(latestSessionPath)) {
+    const raw = fs.readFileSync(latestSessionPath, 'utf8');
+    const rootMatch = /^-\s*projectRoot:\s*(.+)$/m.exec(raw);
+    if (rootMatch && rootMatch[1].trim()) {
+      return rootMatch[1].trim();
+    }
+  }
+
+  // 3. Fallback: activity-map.json under <dataDir>/user/
+  const mapPath = path.join(dataDir, 'user', 'activity-map.json');
+  if (fs.existsSync(mapPath)) {
+    const parsed = tryParseJson(fs.readFileSync(mapPath, 'utf8'));
+    if (parsed.ok && parsed.value && Array.isArray(parsed.value.projects)) {
+      const hit = parsed.value.projects.find((p) => p && p.projectHash === safeHash && p.projectRoot);
+      if (hit) return String(hit.projectRoot).trim();
+    }
+  }
+
+  return '';
+}
+
 function isPrivateWorkspace(cwd = process.cwd(), { env = process.env, projectHash = '' } = {}) {
   const hasCwd = typeof cwd === 'string' && cwd.trim().length > 0;
   let identity = null;
   let normalizedCwd = '';
   let normalizedRoot = '';
 
-  if (hasCwd) {
-    identity = resolveProjectIdentity(cwd);
-    normalizedCwd = normalizeWorkspacePath(cwd);
+  const effectiveCwd = hasCwd ? cwd : (projectHash ? resolveStoredProjectRoot(projectHash, env) : '');
+  if (effectiveCwd) {
+    identity = resolveProjectIdentity(effectiveCwd);
+    normalizedCwd = normalizeWorkspacePath(effectiveCwd);
     normalizedRoot = normalizeWorkspacePath(identity.projectRoot);
     const markerPath = hasPrivateMarkerUpwards(normalizedCwd, normalizedRoot);
     if (markerPath) {
@@ -96,7 +134,7 @@ function isPrivateWorkspace(cwd = process.cwd(), { env = process.env, projectHas
         markerPath,
         reason: `Found ${PRIVATE_MARKER_FILE}`,
         projectRoot: normalizedRoot,
-        projectHash: identity.projectHash,
+        projectHash: projectHash || identity.projectHash,
       };
     }
   }
@@ -196,6 +234,7 @@ module.exports = {
   PRIVATE_MARKER_FILE,
   getPrivateWorkspacesConfigPath,
   loadPrivateWorkspacesConfig,
+  resolveStoredProjectRoot,
   isPrivateWorkspace,
   addPrivateWorkspace,
   removePrivateWorkspace,

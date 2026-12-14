@@ -15,7 +15,6 @@ const {
   classifyEntryScope,
   createPreWriteSnapshot,
   isPinnedEntry,
-  readVaultDirWithMeta,
   normalizeTitleKey,
   writeVaultEntryAtomic,
   resolvePhase2Pipeline,
@@ -291,14 +290,10 @@ function importCodexMemory({
     (typeof resolvedPipeline.rememberMemory === 'function' && resolvedPipeline.rememberMemory) ||
     (resolvedPipeline.userMemMod && typeof resolvedPipeline.userMemMod.rememberMemory === 'function' && resolvedPipeline.userMemMod.rememberMemory);
 
-  // Load existing entries in both User Memory & current Project Memory (Phase 2 two-tier + vault fallback)
-  const dataDir = require('./paths').resolveDataDir(env);
-  const existingUser = readVaultDirWithMeta(path.join(dataDir, 'vault', 'user'), 'user');
-  const existingProject = readVaultDirWithMeta(path.join(dataDir, 'vault', 'project', identity.projectHash), 'project');
-  const existingPhase2 = listPhase2Entries
+  // Load existing entries across canonical User/Project Memory + v4.1 legacy vault
+  const existingAll = listPhase2Entries
     ? listPhase2Entries({ cwd, scope: 'all', includeLegacyVault: true, includeDigests: true, env })
     : [];
-  const existingAll = [...existingUser, ...existingProject, ...(Array.isArray(existingPhase2) ? existingPhase2 : [])];
 
   const existingHashes = new Set(
     existingAll.map((e) => e.importHash || (e.rawData && e.rawData.importHash)).filter(Boolean)
@@ -403,6 +398,7 @@ function importCodexMemory({
               kind: item.kind,
               scope: item.scope,
               tags: item.tags,
+              source: 'codex-import',
               sourceHost: item.sourceHost,
               origin: item.origin,
               pinned: false,

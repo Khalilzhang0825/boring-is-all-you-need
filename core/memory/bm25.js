@@ -108,6 +108,18 @@ function buildDocFingerprint(doc) {
   return `${doc.version || 1}|${doc.updatedAt || ''}|${doc.title?.length || 0}|${doc.body?.length || 0}`;
 }
 
+function hydrateNullProtoTf(rawTf) {
+  const tf = Object.create(null);
+  if (!rawTf || typeof rawTf !== 'object') return tf;
+  for (const [term, val] of Object.entries(rawTf)) {
+    const num = Number(val);
+    if (Number.isFinite(num) && num > 0) {
+      tf[term] = num;
+    }
+  }
+  return tf;
+}
+
 function loadOrUpdateIncrementalIndex(docs, { projectHash = '', persist = true, env = process.env } = {}) {
   let cachedDocs = Object.create(null);
   let indexPath = '';
@@ -118,7 +130,14 @@ function loadOrUpdateIncrementalIndex(docs, { projectHash = '', persist = true, 
     if (fs.existsSync(indexPath)) {
       const parsed = tryParseJson(fs.readFileSync(indexPath, 'utf8'));
       if (parsed.ok && parsed.value && parsed.value.version === 1 && parsed.value.docs && typeof parsed.value.docs === 'object') {
-        cachedDocs = parsed.value.docs;
+        for (const [docId, rawDoc] of Object.entries(parsed.value.docs)) {
+          if (rawDoc && typeof rawDoc === 'object' && rawDoc.tf && typeof rawDoc.tf === 'object') {
+            cachedDocs[docId] = {
+              ...rawDoc,
+              tf: hydrateNullProtoTf(rawDoc.tf),
+            };
+          }
+        }
       } else {
         dirty = true;
       }
@@ -133,7 +152,7 @@ function loadOrUpdateIncrementalIndex(docs, { projectHash = '', persist = true, 
   for (const doc of docs) {
     activeIds.add(doc.id);
     const fp = buildDocFingerprint(doc);
-    const existing = cachedDocs[doc.id];
+    const existing = Object.hasOwn(cachedDocs, doc.id) ? cachedDocs[doc.id] : null;
     if (existing && existing.fp === fp && existing.tf) {
       nextDocs[doc.id] = existing;
       continue;
@@ -225,22 +244,23 @@ function scoreBM25Candidates(query, docs, {
 
   const scored = [];
   for (const doc of docs) {
-    const idxDoc = index.docs[doc.id];
-    if (!idxDoc || idxDoc.length === 0) continue;
+    const idxDoc = Object.hasOwn(index.docs, doc.id) ? index.docs[doc.id] : null;
+    if (!idxDoc || !Number.isFinite(idxDoc.length) || idxDoc.length <= 0) continue;
 
     let bm25Raw = 0;
     const matchedTokens = [];
     for (const term of queryTokens) {
-      const freq = idxDoc.tf[term] || 0;
-      if (freq <= 0) continue;
+      const freq = Object.hasOwn(idxDoc.tf, term) ? Number(idxDoc.tf[term]) : 0;
+      if (!Number.isFinite(freq) || freq <= 0) continue;
       matchedTokens.push(term);
-      const docFreq = index.df[term] || 0;
-      const idf = Math.log(1 + (N - docFreq + 0.5) / (docFreq + 0.5));
+      const docFreq = Object.hasOwn(index.df, term) ? Number(index.df[term]) : 0;
+      const safeDocFreq = Number.isFinite(docFreq) && docFreq > 0 ? docFreq : 0;
+      const idf = Math.log(1 + (N - safeDocFreq + 0.5) / (safeDocFreq + 0.5));
       const denom = freq + k1 * (1 - b + b * (idxDoc.length / avgdl));
       bm25Raw += idf * ((freq * (k1 + 1)) / denom);
     }
 
-    if (bm25Raw <= 0) continue;
+    if (!Number.isFinite(bm25Raw) || bm25Raw <= 0) continue;
 
     let pathBoost = 0;
     if (queryPaths.size > 0 && Array.isArray(idxDoc.pathTokens)) {
@@ -255,6 +275,7 @@ function scoreBM25Candidates(query, docs, {
     const trustWeight = computeSourceTrust(doc);
     const timeDecay = computeTimeDecay(doc, nowMs);
     const finalScore = Number(((bm25Raw + pathBoost) * trustWeight * timeDecay).toFixed(4));
+    if (!Number.isFinite(finalScore) || finalScore <= 0) continue;
 
     scored.push({
       doc,

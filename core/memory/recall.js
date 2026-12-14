@@ -10,7 +10,7 @@ const {
   tryParseJson,
 } = require('./paths');
 const { redactAndTruncate } = require('./secrets');
-const { isPrivateWorkspace } = require('./private-workspace');
+const { isPrivateWorkspace, resolveStoredProjectRoot } = require('./private-workspace');
 const {
   getProjectMemoryDir,
   listMemoryEntries,
@@ -156,7 +156,8 @@ function collectRecallCandidates({
       for (const item of fs.readdirSync(rootDir, { withFileTypes: true })) {
         if (!item.isDirectory()) continue;
         if (!projectMap.has(item.name)) {
-          projectMap.set(item.name, { projectHash: item.name, projectName: item.name, projectRoot: '' });
+          const resolvedRoot = resolveStoredProjectRoot(item.name, env);
+          projectMap.set(item.name, { projectHash: item.name, projectName: item.name, projectRoot: resolvedRoot });
         }
       }
     }
@@ -341,7 +342,7 @@ function recall(query, {
       matchedTokens: item.matchedTokens,
     };
 
-    if (item.finalScore < minScore) {
+    if (!Number.isFinite(item.finalScore) || item.finalScore < minScore) {
       omitted.push({ ...entryMeta, reason: 'below_threshold' });
       continue;
     }

@@ -8,9 +8,11 @@ const {
 } = require('./paths');
 const {
   findPotentialSecrets,
+  findSecretsInValue,
   redactPotentialSecrets,
   redactSecretsInValue,
   hasRedactedSecretMarker,
+  hasRedactedSecretMarkerInValue,
   redactAndTruncate,
 } = require('./secrets');
 const {
@@ -151,9 +153,11 @@ module.exports = {
   resolveProjectIdentity,
   detectProjectStack,
   findPotentialSecrets,
+  findSecretsInValue,
   redactPotentialSecrets,
   redactSecretsInValue,
   hasRedactedSecretMarker,
+  hasRedactedSecretMarkerInValue,
   redactAndTruncate,
   DEFAULT_SESSION_MAX_CHARS,
   PRIVATE_MARKER_FILE,
