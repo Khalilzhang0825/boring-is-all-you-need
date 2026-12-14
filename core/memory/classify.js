@@ -178,6 +178,35 @@ function classifyMemoryScope(input = {}) {
   const hasRepoSignal = REPO_OWNERSHIP_PATTERNS.some((re) => re.test(combined));
   const hasDevSignal = DEVELOPER_OWNERSHIP_PATTERNS.some((re) => re.test(combined));
 
+  const section = String(item.section || '').trim().toLowerCase();
+  if (section) {
+    if (section.includes('rollout') || section.includes("what's in memory") || section.includes('project')) {
+      return {
+        scope: 'project',
+        step: 2,
+        ambiguous: false,
+        reason: 'section-project-ownership',
+        category: item.category || 'fact',
+        conflictKey: primaryConflictKey,
+        promotionCandidateKey: candidateKey,
+      };
+    }
+    if (
+      !hasRepoSignal &&
+      /(?:user\s*profile|user\s*preferences|general\s*tips|personal\s*preferences|developer\s*profile|preferences|tips)/i.test(section)
+    ) {
+      return {
+        scope: 'user',
+        step: 2,
+        ambiguous: false,
+        reason: 'section-user-ownership',
+        category: item.category || (section.includes('profile') ? 'profile' : (section.includes('tip') ? 'tip' : 'preference')),
+        conflictKey: primaryConflictKey,
+        promotionCandidateKey: candidateKey,
+      };
+    }
+  }
+
   if (hasDevSignal && !hasRepoSignal) {
     return {
       scope: 'user',

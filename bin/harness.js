@@ -32,10 +32,10 @@ Commands:
   rollback [--home <dir>] [--json]
   doctor [--home <dir>] [--targets claude,antigravity,codex,pi|all] [--rules en|zh-CN|<path>] [--json]
   hud    [--home <dir>] [--targets claude,antigravity,codex,pi|all] [--rules en|zh-CN|<path>] [--json]
-  evolve <observe|propose|list|diff|eval|promote|reject|rollback> [options]
+  evolve <observe|propose|list|diff|eval|review|promote|reject|rollback> [options]
   skills dedupe [--home <dir>] [--apply] [--force] [--json]
   git-pre-commit
-  memory <init|remember|forget|ignore|rollback|snapshots|promotions|explain|distill|save|search|read|handoff|ack|doctor|instincts|promote|prune> [options]
+  memory <init|remember|forget|ignore|rollback|snapshots|promotions|explain|distill|import|save|search|read|handoff|ack|doctor|instincts|promote|prune> [options]
 
 Global Options:
   --home <dir>       Override target home & default HARNESS_DATA_DIR (sandbox safe)
@@ -84,6 +84,8 @@ function parseArgs(argv) {
     '--project',
     '--query',
     '--file',
+    '--source',
+    '--path',
   ]);
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -129,7 +131,7 @@ function handleMemoryCommand(positionals, opts, env) {
   const cwd = process.cwd();
 
   if (!sub) {
-    throw new Error('Missing memory subcommand: init|remember|forget|ignore|save|search|read|handoff|ack|doctor|instincts|promote|prune');
+    throw new Error('Missing memory subcommand: init|remember|forget|ignore|rollback|snapshots|promotions|explain|distill|import|save|search|read|handoff|ack|doctor|instincts|promote|prune');
   }
 
   if (sub === 'init') {
@@ -249,9 +251,12 @@ function handleMemoryCommand(positionals, opts, env) {
 
   if (sub === 'rollback') {
     const snapshotId = positionals[1] || 'latest';
-    const rawScope = typeof opts.scope === 'string' ? opts.scope : 'user';
+    const hasExplicitScope = typeof opts.scope === 'string' && opts.scope.trim().length > 0;
+    const rawScope = hasExplicitScope ? opts.scope.trim().toLowerCase() : 'all';
     const scope = rawScope === 'global' ? 'user' : rawScope;
-    const res = memory.rollbackMemorySnapshot(snapshotId, { scope, cwd, env });
+    const res = hasExplicitScope
+      ? memory.rollbackMemorySnapshot(snapshotId, { scope, cwd, env })
+      : memory.rollbackPreWriteSnapshot(snapshotId, { scope, cwd, env });
     if (opts.json) {
       console.log(JSON.stringify(res, null, 2));
       if (!res.ok) process.exitCode = 1;
@@ -260,7 +265,9 @@ function handleMemoryCommand(positionals, opts, env) {
     if (!res.ok) {
       throw new Error(res.error || `Failed to rollback memory snapshot "${snapshotId}"`);
     }
-    console.log(`Rolled back ${res.scope} memory to snapshot ${res.snapshotId} (restored=${res.restoredFiles.length}, removed=${res.removedFiles.length})`);
+    const restoredCount = Array.isArray(res.restoredFiles) ? res.restoredFiles.length : (res.restoredFiles || 0);
+    const removedCount = Array.isArray(res.removedFiles) ? res.removedFiles.length : (res.removedFiles || 0);
+    console.log(`Rolled back ${res.scope || scope} memory to snapshot ${res.snapshotId} (restored=${restoredCount}, removed=${removedCount})`);
     return;
   }
 
@@ -548,6 +555,29 @@ function handleMemoryCommand(positionals, opts, env) {
     }
     const res = memory.pruneInstincts({ maxAgeDays, cwd, env });
     console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (sub === 'import') {
+    const from = String(opts.from || 'codex').trim().toLowerCase();
+    if (from !== 'codex') {
+      throw new Error(`Unsupported memory import source "${from}": currently supported: codex`);
+    }
+    const sourceDir = typeof opts.source === 'string'
+      ? opts.source
+      : (typeof opts.path === 'string' ? opts.path : (positionals[1] || undefined));
+    const res = memory.importCodexMemory({ sourceDir, cwd, env });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    if (res.missingSource) {
+      console.log(`Codex memory source not found at ${res.sourceDir} (added=0, skipped=0, redacted=0).`);
+      return;
+    }
+    console.log(
+      `Imported Codex memory from ${res.sourceDir}: added=${res.added}, skipped=${res.skipped}, redacted=${res.redacted}, pinnedPreserved=${res.pinnedPreserved}, snapshot=${res.snapshotId || 'none'}`
+    );
     return;
   }
 
@@ -1006,6 +1036,9 @@ function buildHudReport({ paths, targets, cwd, rulesOpt = '' }) {
   const latestSnapshot = readLatestSessionSnapshot(sessionsDir);
   const inventory = buildHookInventory(env);
   const evolve = require(path.join(REPO_ROOT, 'core', 'evolve')).getEvolveSummary({ cwd, env });
+  const worker = typeof memory.getDistillWorkerStatus === 'function'
+    ? memory.getDistillWorkerStatus({ env })
+    : null;
 
   const doctorPassed = doctor.checks.filter((c) => c.ok).length;
   const dupCheck = doctor.checks.find((c) => c.name === 'cross-host-skill-duplicates');
@@ -1057,6 +1090,7 @@ function buildHudReport({ paths, targets, cwd, rulesOpt = '' }) {
     },
     inventory,
     evolve,
+    worker,
     warnings,
   };
 }
@@ -1122,6 +1156,13 @@ function printHudHuman(hud) {
       : 'n/a';
     console.log(
       `Evolve (RSI): obs=${ev.totalObservations} | highRiskBlocks=${ev.highRiskBlocks} | proposals(pending=${ev.proposals.pending}, promoted=${ev.proposals.promoted}, rejected=${ev.proposals.rejected}) | latestEval=${evalStr}`
+    );
+  }
+  if (hud.worker) {
+    const w = hud.worker;
+    const errPart = w.lastError ? ` | lastError=${w.lastError}` : '';
+    console.log(
+      `Worker: enabled=${w.enabled} | driver=${w.driver} | status=${w.status} | lastRun=${w.lastRunAt || 'never'} | failures=${w.consecutiveFailures}/${w.maxRetries}${errPart}`
     );
   }
   if (hud.warnings.length > 0) {

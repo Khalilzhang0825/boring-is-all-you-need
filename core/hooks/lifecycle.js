@@ -1080,6 +1080,21 @@ function handleStop(event, options = {}) {
     });
   }
 
+  // Optional background async Distillation Worker (default OFF; detached & non-blocking).
+  if (typeof memory.spawnDistillWorkerIfNeeded === 'function') {
+    try {
+      memory.spawnDistillWorkerIfNeeded({
+        cwd,
+        env,
+        ...(options.spawnWorker ? { spawnImpl: options.spawnWorker } : {}),
+      });
+    } catch (workerErr) {
+      if (env && env.HARNESS_DEBUG === '1') {
+        process.stderr.write(`[harness:distill-worker] spawn skipped: ${workerErr && workerErr.message ? workerErr.message : String(workerErr)}\n`);
+      }
+    }
+  }
+
   return {
     additionalContext: '',
     warnings,

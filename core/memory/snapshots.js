@@ -40,7 +40,20 @@ function resolveSnapshotScopeDir({ scope = 'user', projectHash = '', cwd = proce
       targets: ['entries', 'digests'],
     };
   }
-  throw new Error(`Invalid snapshot scope "${scope}": expected "user" or "project"`);
+  if (normalizedScope === 'all') {
+    const userCtx = resolveSnapshotScopeDir({ scope: 'user', env });
+    const projCtx = resolveSnapshotScopeDir({ scope: 'project', projectHash, cwd, env });
+    return {
+      scope: 'all',
+      projectHash: projCtx.projectHash,
+      baseDir: userCtx.baseDir,
+      snapshotsRoot: userCtx.snapshotsRoot,
+      targets: userCtx.targets,
+      userCtx,
+      projCtx,
+    };
+  }
+  throw new Error(`Invalid snapshot scope "${scope}": expected "user", "project", or "all"`);
 }
 
 function collectFilesRecursively(baseDir, relTarget) {
@@ -99,14 +112,44 @@ function createMemorySnapshot({
   ensureDir(filesDir);
 
   const files = [];
-  for (const target of ctx.targets) {
-    const relPaths = collectFilesRecursively(ctx.baseDir, target);
-    for (const rel of relPaths) {
-      const src = path.join(ctx.baseDir, rel);
-      const dst = path.join(filesDir, rel);
-      const content = fs.readFileSync(src, 'utf8');
-      atomicWriteFile(dst, content);
-      files.push(rel.replace(/\\/g, '/'));
+  let userFiles = [];
+  let projectFiles = [];
+
+  if (ctx.scope === 'all') {
+    for (const target of ctx.userCtx.targets) {
+      const relPaths = collectFilesRecursively(ctx.userCtx.baseDir, target);
+      for (const rel of relPaths) {
+        const src = path.join(ctx.userCtx.baseDir, rel);
+        const dst = path.join(filesDir, 'user', rel);
+        const content = fs.readFileSync(src, 'utf8');
+        atomicWriteFile(dst, content);
+        const norm = rel.replace(/\\/g, '/');
+        userFiles.push(norm);
+        files.push(`user/${norm}`);
+      }
+    }
+    for (const target of ctx.projCtx.targets) {
+      const relPaths = collectFilesRecursively(ctx.projCtx.baseDir, target);
+      for (const rel of relPaths) {
+        const src = path.join(ctx.projCtx.baseDir, rel);
+        const dst = path.join(filesDir, 'project', rel);
+        const content = fs.readFileSync(src, 'utf8');
+        atomicWriteFile(dst, content);
+        const norm = rel.replace(/\\/g, '/');
+        projectFiles.push(norm);
+        files.push(`project/${norm}`);
+      }
+    }
+  } else {
+    for (const target of ctx.targets) {
+      const relPaths = collectFilesRecursively(ctx.baseDir, target);
+      for (const rel of relPaths) {
+        const src = path.join(ctx.baseDir, rel);
+        const dst = path.join(filesDir, rel);
+        const content = fs.readFileSync(src, 'utf8');
+        atomicWriteFile(dst, content);
+        files.push(rel.replace(/\\/g, '/'));
+      }
     }
   }
 
@@ -118,6 +161,14 @@ function createMemorySnapshot({
     reason: String(reason || 'pre-write'),
     createdAt: now.toISOString(),
     targets: ctx.targets,
+    ...(ctx.scope === 'all'
+      ? {
+          userTargets: ctx.userCtx.targets,
+          projectTargets: ctx.projCtx.targets,
+          userFiles,
+          projectFiles,
+        }
+      : {}),
     files,
   };
   atomicWriteFile(path.join(snapDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
@@ -190,40 +241,49 @@ function rollbackMemorySnapshot(snapshotId = 'latest', {
   }
   const manifest = parsed.value;
   const filesDir = path.join(targetSnap.snapshotDir, 'files');
-  const snapFileSet = new Set((manifest.files || []).map((f) => f.replace(/\\/g, '/')));
-
-  // Collect currently existing files in the snapshotted targets only (never touches unrelated projects/configs).
-  const currentFiles = [];
-  for (const target of (manifest.targets || ctx.targets)) {
-    currentFiles.push(...collectFilesRecursively(ctx.baseDir, target).map((f) => f.replace(/\\/g, '/')));
-  }
-
   const removedFiles = [];
-  for (const rel of currentFiles) {
-    if (!snapFileSet.has(rel)) {
-      const full = path.join(ctx.baseDir, rel);
-      if (fs.existsSync(full)) {
-        fs.unlinkSync(full);
-        removedFiles.push(rel);
+  const restoredFiles = [];
+
+  const restoreScopeTargets = (baseDir, targets, snapRelFiles, backupPrefix = '') => {
+    const snapFileSet = new Set((snapRelFiles || []).map((f) => f.replace(/\\/g, '/')));
+    const currentFiles = [];
+    for (const target of targets) {
+      currentFiles.push(...collectFilesRecursively(baseDir, target).map((f) => f.replace(/\\/g, '/')));
+    }
+    for (const rel of currentFiles) {
+      if (!snapFileSet.has(rel)) {
+        const full = path.join(baseDir, rel);
+        if (fs.existsSync(full)) {
+          fs.unlinkSync(full);
+          removedFiles.push(backupPrefix ? `${backupPrefix}/${rel}` : rel);
+        }
       }
     }
-  }
+    for (const rel of snapFileSet) {
+      const src = backupPrefix ? path.join(filesDir, backupPrefix, rel) : path.join(filesDir, rel);
+      if (!fs.existsSync(src)) continue;
+      const dst = path.join(baseDir, rel);
+      const content = fs.readFileSync(src, 'utf8');
+      atomicWriteFile(dst, content);
+      restoredFiles.push(backupPrefix ? `${backupPrefix}/${rel}` : rel);
+    }
+  };
 
-  const restoredFiles = [];
-  for (const rel of snapFileSet) {
-    const src = path.join(filesDir, rel);
-    if (!fs.existsSync(src)) continue;
-    const dst = path.join(ctx.baseDir, rel);
-    const content = fs.readFileSync(src, 'utf8');
-    atomicWriteFile(dst, content);
-    restoredFiles.push(rel);
+  if (manifest.scope === 'all') {
+    const userCtx = resolveSnapshotScopeDir({ scope: 'user', env });
+    const projHash = manifest.projectHash || ctx.projectHash || resolveProjectIdentity(cwd).projectHash;
+    const projCtx = resolveSnapshotScopeDir({ scope: 'project', projectHash: projHash, cwd, env });
+    restoreScopeTargets(userCtx.baseDir, manifest.userTargets || userCtx.targets, manifest.userFiles || [], 'user');
+    restoreScopeTargets(projCtx.baseDir, manifest.projectTargets || projCtx.targets, manifest.projectFiles || [], 'project');
+  } else {
+    restoreScopeTargets(ctx.baseDir, manifest.targets || ctx.targets, manifest.files || [], '');
   }
 
   return {
     ok: true,
     snapshotId: targetSnap.snapshotId,
-    scope: ctx.scope,
-    projectHash: ctx.projectHash,
+    scope: manifest.scope || ctx.scope,
+    projectHash: manifest.projectHash || ctx.projectHash,
     restoredFiles,
     removedFiles,
   };
