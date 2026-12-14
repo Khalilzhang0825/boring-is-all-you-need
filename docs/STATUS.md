@@ -2,8 +2,24 @@
 
 ## Current Phase
 
-- Phase: **Published v4.1.0 (`boring-is-all-you-need` — Two-Layer Eval Suite: 30-Session Governance Stress + Live `GLM-5.3-Flash` Pi Benchmark)**
-- Last Updated: 2026-11-28
+- Phase: **Ready for Release v5.0.0 (`boring-is-all-you-need` — Governed RSI Hardening, Cross-Host Two-Tier Memory + BM25 Recall, Optional Async Distillation Worker & Codex Read-Only Import)**
+- Last Updated: 2026-12-14
+
+## 2026-12-14（v5.0.0 — 受控自进化闭环加固、跨宿主双层记忆与 BM25 召回、可选异步 Distillation Worker 与 Codex 只读导入）
+
+### Completed
+
+- **Phase 1 — Governed RSI & Hook Reliability (`feat/phase1-rsi`, #15–#20)**:
+  - Unified 8,000-char `fitFinalContextOutput` / `loadSessionStartBundle` output budget wrapper, pending-first vault handoff search, and shared handoff ID deduplication across `docs/HANDOFF.md` and vault.
+  - Filtered failed/blocked edits out of `state.editedFiles`/`sessionEditedFiles`; set H13 check-only by default, `[ReplyStatus]` opt-in, H12 `strict`-only, and H07 capped at 1 high-confidence match with cross-event dedup.
+  - Added multi-line PEM/YAML + single-line pre-disk secret redaction (`core/memory/secrets.js`), root-cause error clustering with `attemptId` & deterministic repair-evidence gating (`core/evolve/cluster.js`), project-scoped proposal keys/overrides + Eval-Gate convergence (`core/evolve/{proposals,gate,index}.js`), single-line `SessionStart` RSI notice, `harness evolve review`, and dynamic eval aggregation.
+- **Phase 2 — Cross-Host Two-Tier Memory, BM25 Auto-Recall & Host-Assisted Distillation (`feat/phase2-memory`, #21–#25)**:
+  - Built two-tier User/Project Memory storage (`core/memory/user-memory.js`), Private Workspace zero-pollution isolation (`core/memory/private-workspace.js`), 3-step scope classifier + 4-tier conflict precedence + Pinned Memory protection (`core/memory/classify.js`), and zero-git rolling snapshots/rollback (`core/memory/snapshots.js`) with v4.1 read-only compat.
+  - Added 4-section `<= 2,000`-char User Memory Summary & deterministic `Stop` Recent Activity Map (`core/memory/activity-map.js`), zero-dep bilingual BM25 engine & `<= 250`-token project-scoped auto-recall with ADR-0003 read-only boundary + redacted Recall Receipts (`core/memory/{bm25,recall}.js`), standardized Distillation pack/validate/apply pipeline (`core/memory/distill.js`), and concise bilingual global rules guidance (`40L / 40L <= 75L`).
+- **Phase 3 — Optional Async Distillation Worker, Codex Read-Only Import & v5.0.0 Closeout (`feat/phase3-worker`, #26–#29)**:
+  - Added one-way strictly read-only Codex `memories_v2` import (`core/memory/codex-import.js`) and real Phase 2 bridge (`core/memory/phase2-bridge.js`) with multi-line secret redaction, Pinned Memory preservation, ADR-0003 boundary, and composite `scope: 'all'` snapshot rollback.
+  - Added optional default-OFF detached async Distillation Worker (`core/memory/distill-worker.js`, `http` native-fetch & headless `command` drivers) with atomic locking, cooldown/retry bounds, strict `HARNESS_DISTILL_WORKER_ACTIVE=1` anti-recursion short-circuit, fail-silent fault isolation, and redacted `hud`/`doctor` telemetry.
+  - Unified `5.0.0` version identifiers across `package.json`, `core/constants.js`, `scripts/templates/install-windows.ps1`, `README.md`, `README.zh-CN.md`, and `evals/results/latest.{json,md}`; added cross-phase v5.0.0 E2E acceptance suite (`tests/v5-e2e-acceptance.test.js`).
 
 ## 2026-11-28（v4.1.0 — 双层 Eval 升级：30 会话无门禁 vs 受控自进化压测 + 真实 GLM-5.3-Flash 端到端实测）
 

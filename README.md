@@ -20,12 +20,12 @@ One compact core for **Claude Code**, **Codex**, **Antigravity**, and **Pi Agent
 
 Modern AI coding agents fail in predictable, boring ways — not because the frontier model is weak, but because the **runtime environment around it** lacks deterministic guardrails and memory continuity:
 
-| Failure Mode | Typical Ad-Hoc Setup | Boring Harness (`v4.1.0`) |
+| Failure Mode | Typical Ad-Hoc Setup | Boring Harness (`v5.0.0`) |
 | --- | --- | --- |
 | **Unread Blind Edits & Destructive Commands** | Prompts politely ask the model to read first and avoid `rm -rf` or `--no-verify` — ignored under long context. | **Deterministic `PreToolUse` Gates (`H08`–`H11`)** physically block unread edits, sensitive-file blind edits, `rm -rf .git`, `git reset --hard`, PowerShell `Remove-Item -Recurse -Force`, config tampering, and `--no-verify`. |
 | **Silent Error Swallowing** | Agents "fix" broken tests by writing empty `catch {}`, `except: pass`, or `.catch(() => [])`. | **Zero-LLM Silent Failure Hunter (`H15` / `SF01`–`SF04`)** inspects JS/TS, Python, and Go edits deterministically on `PostToolUse` & `Stop`. |
 | **Post-Compaction Amnesia** | After context compaction, agents hallucinate file contents or re-run stale instructions from old summaries. | **Compaction Recovery (`H04`) + Stale-Replay Guard (`H01`)** resets GateGuard read caches, injects recovery steps, and wraps prior snapshots as historical reference only. |
-| **Cross-Host Drift & Skill Duplication** | Copy-pasting giant `CLAUDE.md` / `AGENTS.md` files across tools; Codex/Cursor double-scanning `~/.agents/skills`. | **Core + Thin Adapters** deploy one `33`-line source of truth (`<= 75` lines hard budget) to 4 hosts + `harness skills dedupe` & `doctor` checks. |
+| **Cross-Host Drift & Skill Duplication** | Copy-pasting giant `CLAUDE.md` / `AGENTS.md` files across tools; Codex/Cursor double-scanning `~/.agents/skills`. | **Core + Thin Adapters** deploy one `40`-line source of truth (`<= 75` lines hard budget) to 4 hosts + `harness skills dedupe` & `doctor` checks. |
 | **Uncontrolled "Self-Evolving" Black Boxes** | Frameworks silently mutate system prompts or append unvetted memories until context bloats and false positives spike. | **Governed RSI (`Observe → Propose → Eval-Gate → Promote / Rollback`)**: hooks only *observe*; every promotion must pass deterministic secret, token-budget, regression, and anti-FPR gates with one-command rollback. |
 
 ---
