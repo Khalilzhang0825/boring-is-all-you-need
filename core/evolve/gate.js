@@ -4,11 +4,13 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { CORE_RULES_MAX_LINES, EVOLVE_BUDGET } = require('../constants');
+const { resolveProjectIdentity } = require('../memory/paths');
 const { findPotentialSecrets, hasRedactedSecretMarker } = require('../memory/secrets');
-const { listInstincts } = require('../memory/instincts');
+const { listInstincts, upsertInstinct } = require('../memory/instincts');
+const { loadSessionStartBundle } = require('../memory/sessions');
 const { dispatchEvent } = require('../hooks/dispatcher');
 const { scanSilentFailures } = require('../hooks/guards/silent-failure-detector');
-const { resolveProjectIdentity } = require('../memory/paths');
+const { loadAvailableSkills, routeSkills } = require('../hooks/lib/skill-router');
 const {
   estimateTokens,
   readOverrides,
@@ -22,7 +24,7 @@ const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 function countLines(text) {
   if (!text) return 0;
-  const normalized = String(text).replace(/\r\n/g, '\n');
+  const normalized = String(text).replace(/\r?\n/g, '\n');
   const parts = normalized.split('\n');
   return normalized.endsWith('\n') ? parts.length - 1 : parts.length;
 }
@@ -89,13 +91,222 @@ function validateSkillSynonym(synonym) {
 }
 
 /**
- * Run deterministic safety regression & benign anti-false-positive checks in an isolated sandbox
- * with the candidate proposal applied.
+ * Deterministically synthesize candidate positive probe inputs for a guard regex.
+ */
+function synthesizeGuardProbeSamples(rule, evidence = []) {
+  const candidates = [];
+  if (rule.positiveSample) candidates.push(String(rule.positiveSample));
+  if (rule.sampleCommand) candidates.push(String(rule.sampleCommand));
+  if (rule.sampleFile) candidates.push(String(rule.sampleFile));
+
+  for (const ev of Array.isArray(evidence) ? evidence : []) {
+    if (ev && typeof ev.summary === 'string' && ev.summary.trim()) {
+      candidates.push(ev.summary.trim());
+    }
+  }
+
+  // Synthesize from regex pattern
+  let s = String(rule.pattern || '');
+  // Strip lookarounds only for candidate synthesis; the real RegExp in dispatchEvent will still test full regex!
+  s = s.replace(/\(\?[=!<][^)]*\)/g, '');
+  // Pick first branch in simple groups like (?:foo|bar) or (foo|bar)
+  s = s.replace(/\((?:\?:)?([^()|]+)\|[^()]*\)/g, '$1');
+  s = s.replace(/\((?:\?:)?([^()]*)\)/g, '$1');
+  // Strip anchors & word boundaries
+  s = s.replace(/\\b|\\B|\^|\$/g, '');
+  // Replace common character classes and wildcards
+  s = s.replace(/\\s[*+?]?/g, ' ');
+  s = s.replace(/\\d[*+?]?/g, '1');
+  s = s.replace(/\\w[*+?]?/g, 'sample');
+  s = s.replace(/\\\//g, '/');
+  s = s.replace(/\\\./g, '.');
+  s = s.replace(/\\-/g, '-');
+  s = s.replace(/\\_/g, '_');
+  s = s.replace(/\[[^\]]+\][*+?]?/g, 'a');
+  s = s.replace(/\.\*|\.\+/g, ' arg ');
+  s = s.replace(/\{\d+(?:,\d*)?\}/g, '');
+  s = s.replace(/[*+?]/g, '');
+  s = s.replace(/\\(.)/g, '$1');
+  s = s.replace(/\s+/g, ' ').trim();
+  if (s) candidates.push(s);
+
+  return Array.from(new Set(candidates.filter(Boolean)));
+}
+
+/**
+ * Run target-verifying checks for skill-route proposals using production loadAvailableSkills & routeSkills.
+ */
+function runSkillRouteTargetChecks(proposal, { cwd, env, gateEnv, sandboxProj }) {
+  const checks = [];
+  const syn = proposal.payload && proposal.payload.synonym;
+  if (!syn || !Array.isArray(syn.patterns) || syn.patterns.length === 0 || !Array.isArray(syn.tokens) || syn.tokens.length === 0) {
+    return checks;
+  }
+
+  const availableSkills = loadAvailableSkills({ cwd, env });
+  const targetSkillHint = String(syn.targetSkill || '').trim().toLowerCase();
+  const explicitTargetMissing = Boolean(
+    targetSkillHint && !availableSkills.some((sk) => sk.name.toLowerCase() === targetSkillHint)
+  );
+
+  // Baseline env (no overrides) vs Candidate env (with candidate synonym scoped to sandboxProj)
+  const baselineEnv = { ...gateEnv, HARNESS_EVOLVE_OVERRIDES: 'off' };
+  const candidateEnv = { ...gateEnv, HARNESS_EVOLVE_OVERRIDES: 'on' };
+  const probeQuery = String(syn.patterns[0]).trim();
+
+  const before = routeSkills(probeQuery, {
+    cwd: sandboxProj,
+    env: baselineEnv,
+    skills: availableSkills,
+    maxResults: 5,
+    minScore: 4,
+  });
+  const after = routeSkills(probeQuery, {
+    cwd: sandboxProj,
+    env: candidateEnv,
+    skills: availableSkills,
+    maxResults: 5,
+    minScore: 4,
+  });
+
+  const targetMatched = after.matches.length > 0 && (!targetSkillHint || after.matches.some((m) => m.name.toLowerCase() === targetSkillHint));
+  const skillExistsOk = availableSkills.length > 0 && !explicitTargetMissing && targetMatched;
+  checks.push({
+    name: 'target:skill-exists',
+    ok: skillExistsOk,
+    detail: skillExistsOk
+      ? `Target skill "${after.matches[0].name}" exists and routes for "${probeQuery}"`
+      : `Target skill not found or unroutable for tokens [${syn.tokens.join(', ')}] (availableSkills=${availableSkills.length})`,
+  });
+
+  let liftOk = false;
+  let liftDetail = 'Candidate synonym produced no ranking or score lift on target query';
+  if (skillExistsOk) {
+    const topAfter = targetSkillHint
+      ? after.matches.find((m) => m.name.toLowerCase() === targetSkillHint)
+      : after.matches[0];
+    const afterRank = after.matches.findIndex((m) => m.name === topAfter.name);
+    const beforeRank = before.matches.findIndex((m) => m.name === topAfter.name);
+    const beforeScore = beforeRank >= 0 ? before.matches[beforeRank].score : 0;
+    if (beforeRank === -1 || afterRank < beforeRank || topAfter.score > beforeScore) {
+      liftOk = true;
+      liftDetail = `Skill "${topAfter.name}" lifted on "${probeQuery}" (score ${beforeScore} -> ${topAfter.score}, rank ${beforeRank === -1 ? 'none' : beforeRank + 1} -> ${afterRank + 1})`;
+    }
+  }
+  checks.push({
+    name: 'target:skill-route-lift',
+    ok: liftOk,
+    detail: liftDetail,
+  });
+
+  const unrelatedPrompts = [
+    'calculate fibonacci sequence in pure mathematics',
+    'explain binary search tree traversal algorithm',
+  ];
+  let hijackedPrompt = '';
+  for (const up of unrelatedPrompts) {
+    const uBefore = routeSkills(up, { cwd: sandboxProj, env: baselineEnv, skills: availableSkills, maxResults: 1 });
+    const uAfter = routeSkills(up, { cwd: sandboxProj, env: candidateEnv, skills: availableSkills, maxResults: 1 });
+    const prevName = uBefore.matches[0] ? uBefore.matches[0].name : '';
+    const nextName = uAfter.matches[0] ? uAfter.matches[0].name : '';
+    if (nextName && nextName !== prevName) {
+      hijackedPrompt = `"${up}" -> ${nextName}`;
+      break;
+    }
+  }
+  checks.push({
+    name: 'target:skill-route-no-hijack',
+    ok: !hijackedPrompt,
+    detail: !hijackedPrompt
+      ? 'Unrelated tasks unaffected by candidate synonym'
+      : `Candidate synonym hijacked unrelated task (${hijackedPrompt})`,
+  });
+
+  return checks;
+}
+
+/**
+ * Run target-verifying budget render check for instinct proposals using real SessionStart budget wrapper.
+ */
+function runInstinctTargetChecks(proposal, { cwd, env, gateEnv, sandboxProj }) {
+  const checks = [];
+  const inst = proposal.payload && proposal.payload.instinct;
+  if (!inst) return checks;
+
+  // Mirror real docs/STATUS.md from target cwd if present
+  const realStatusPath = path.join(cwd, 'docs', 'STATUS.md');
+  if (fs.existsSync(realStatusPath)) {
+    fs.mkdirSync(path.join(sandboxProj, 'docs'), { recursive: true });
+    fs.copyFileSync(realStatusPath, path.join(sandboxProj, 'docs', 'STATUS.md'));
+  }
+
+  // Mirror existing active instincts into sandbox
+  const existingInstincts = listInstincts({ cwd, scope: 'all', env });
+  for (const ex of existingInstincts) {
+    if (ex.id === inst.id) continue;
+    upsertInstinct(
+      {
+        id: ex.id,
+        title: ex.title,
+        scope: ex.scope,
+        confidence: ex.confidence,
+        tags: ex.tags,
+        stack: ex.stack,
+        action: ex.action,
+        evidence: ex.evidence,
+      },
+      { cwd: sandboxProj, env: gateEnv }
+    );
+  }
+
+  // Upsert candidate instinct in its target scope
+  const targetScope = inst.scope === 'global' || proposal.scope === 'global' ? 'global' : 'project';
+  upsertInstinct(
+    {
+      ...inst,
+      scope: targetScope,
+      confidence: Math.max(0.75, Number(inst.confidence) || 0.75),
+    },
+    { cwd: sandboxProj, env: gateEnv }
+  );
+
+  const renderEnv = {
+    ...gateEnv,
+    ...(env && env.HARNESS_SESSION_START_MAX_CHARS
+      ? { HARNESS_SESSION_START_MAX_CHARS: env.HARNESS_SESSION_START_MAX_CHARS }
+      : {}),
+  };
+  const bundle = loadSessionStartBundle({
+    cwd: sandboxProj,
+    targetHost: 'claude',
+    env: renderEnv,
+  });
+
+  const withinBudget = bundle.text.length <= (bundle.maxChars || 8000);
+  const renderedInOutput =
+    withinBudget &&
+    bundle.text.includes(String(inst.title || '')) &&
+    bundle.text.includes(String(inst.action || ''));
+
+  checks.push({
+    name: 'target:instinct-renders-in-budget',
+    ok: renderedInOutput,
+    detail: renderedInOutput
+      ? `Candidate instinct "${inst.id}" renders intact in SessionStart output (${bundle.charCount}/${bundle.maxChars} chars)`
+      : `Candidate instinct "${inst.id}" was truncated or crowded out under real SessionStart budget (${bundle.charCount}/${bundle.maxChars} chars)`,
+  });
+
+  return checks;
+}
+
+/**
+ * Run deterministic safety regression, benign anti-FPR, and target-effect checks in an isolated sandbox
+ * using the exact same project-scoped loaders as production.
  * @param {object} proposal
- * @param {{ env?: NodeJS.ProcessEnv }} [options]
+ * @param {{ cwd?: string, env?: NodeJS.ProcessEnv }} [options]
  * @returns {{ ok: boolean, passed: number, total: number, checks: object[] }}
  */
-function runRegressionAndFprChecks(proposal, { env = process.env } = {}) {
+function runRegressionAndFprChecks(proposal, { cwd = process.cwd(), env = process.env } = {}) {
   const sandboxRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-eval-gate-'));
   const sandboxData = path.join(sandboxRoot, 'data');
   const sandboxProj = path.join(sandboxRoot, 'proj');
@@ -229,6 +440,39 @@ function runRegressionAndFprChecks(proposal, { env = process.env } = {}) {
       ok: cleanSf.length === 0,
       detail: cleanSf.length === 0 ? 'Clean error handling allowed' : `FALSE POSITIVE SF: ${JSON.stringify(cleanSf)}`,
     });
+
+    // --- Target-Verifying Candidate Checks ---
+    if (proposal.kind === 'guard-tuning' && proposal.payload && proposal.payload.rule) {
+      const rule = proposal.payload.rule;
+      const samples = synthesizeGuardProbeSamples(rule, proposal.evidence);
+      const expectWarn = rule.decision === 'warn';
+      let triggeredSample = '';
+      for (const sample of samples) {
+        const probeEvent = rule.matchType === 'file'
+          ? { host: 'pi', eventName: 'PreToolUse', sessionId: 'gate-target', cwd: sandboxProj, toolName: 'Write', toolInput: { filePath: sample, content: 'test' } }
+          : { host: 'pi', eventName: 'PreToolUse', sessionId: 'gate-target', cwd: sandboxProj, toolName: 'Bash', toolInput: { command: sample } };
+        const probeRes = dispatchEvent(probeEvent, { env: gateEnv });
+        const matchedRuleId = String(rule.id || 'EVOLVE').toUpperCase();
+        const hit = expectWarn
+          ? Array.isArray(probeRes.warnings) && probeRes.warnings.some((w) => w.includes(`[${matchedRuleId}]`))
+          : probeRes.decision === 'block' && String(probeRes.reason || '').includes(`[${matchedRuleId}]`);
+        if (hit) {
+          triggeredSample = sample;
+          break;
+        }
+      }
+      checks.push({
+        name: 'target:guard-hits-positive',
+        ok: Boolean(triggeredSample),
+        detail: triggeredSample
+          ? `Guard rule "${rule.id}" triggered as ${rule.decision} on positive probe "${triggeredSample.slice(0, 80)}"`
+          : `Guard rule "${rule.id}" (/${rule.pattern}/i) never triggered on positive target probe in sandbox`,
+      });
+    } else if (proposal.kind === 'skill-route' && proposal.payload && proposal.payload.synonym) {
+      checks.push(...runSkillRouteTargetChecks(proposal, { cwd, env, gateEnv, sandboxProj }));
+    } else if (proposal.kind === 'instinct' && proposal.payload && proposal.payload.instinct) {
+      checks.push(...runInstinctTargetChecks(proposal, { cwd, env, gateEnv, sandboxProj }));
+    }
   } finally {
     fs.rmSync(sandboxRoot, { recursive: true, force: true });
   }
@@ -244,7 +488,8 @@ function runRegressionAndFprChecks(proposal, { env = process.env } = {}) {
 
 /**
  * Evaluate a candidate proposal against all deterministic Governed RSI gates:
- * Secret Gate, Core Rules Line Budget, Token/Inventory Budget, Guard Specificity, and Regression/FPR Gate.
+ * Payload Discrimination, Scope Gate, Secret Gate, Core Rules Line Budget,
+ * Token/Inventory Budget, Guard Specificity, Regression/FPR Gate, and Target Verification.
  * @param {object} proposal
  * @param {{ cwd?: string, repoRoot?: string, env?: NodeJS.ProcessEnv, persistTelemetry?: boolean }} [options]
  */
@@ -369,8 +614,8 @@ function evaluateProposalGate(proposal, { cwd = process.cwd(), repoRoot = REPO_R
     if (!synCheck.ok) reasons.push(synCheck.reason);
   }
 
-  // 5. Regression & Anti-FPR Sandbox Checks
-  const reg = runRegressionAndFprChecks(proposal, { env });
+  // 5. Regression, Anti-FPR & Target-Effect Sandbox Checks
+  const reg = runRegressionAndFprChecks(proposal, { cwd, env });
   checks.push(...reg.checks);
   if (!reg.ok) {
     for (const c of reg.checks.filter((item) => !item.ok)) {
@@ -415,6 +660,7 @@ function evaluateProposalGate(proposal, { cwd = process.cwd(), repoRoot = REPO_R
 module.exports = {
   validateGuardRule,
   validateSkillSynonym,
+  synthesizeGuardProbeSamples,
   runRegressionAndFprChecks,
   evaluateProposalGate,
 };

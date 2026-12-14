@@ -401,7 +401,14 @@ test('Governed RSI P0/P1 hardening: evidence secret gate, out-of-order rollback 
   assert.equal(memory.listInstincts({ cwd: sb.projA, scope: 'project', env: sb.env }).length, 0);
   assert.equal(evolve.readOverrides(sb.env).guardRules.length, 1, 'Rolling back instinct A must not clobber guard-tuning B');
 
-  // 4. CLI `evolve observe --kind skill-route --pattern ... --tokens ...`
+  // 4. CLI `evolve observe --kind skill-route --pattern ... --tokens ...` (with real workspace target skill)
+  const perfSkillDir = path.join(sb.projA, '.agents', 'skills', 'perf-audit');
+  fs.mkdirSync(perfSkillDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(perfSkillDir, 'SKILL.md'),
+    '---\nname: perf-audit\nkeywords: [benchmark, profiling, performance]\ntags: [perf, optimization]\n---\n',
+    'utf8'
+  );
   for (let i = 0; i < 2; i += 1) {
     const cliObs = runCli(
       ['evolve', 'observe', '--home', sb.homeDir, '--type', 'user-correction', '--kind', 'skill-route', '--pattern', '压测,性能分析', '--tokens', 'benchmark,profiling', '--summary', 'Route perf prompts'],
@@ -832,4 +839,114 @@ test('Ticket #18: project-scoped proposal keys/overrides isolation, discriminate
   const restoredSyn = liveOv.skillSynonyms.find((s) => s.id === 'syn-same-id-route' && s.targetProjectHash === rbHash);
   assert.ok(restoredSyn, 'Rollback of same-ID skill-route replacement must restore original synonym');
   assert.deepEqual(restoredSyn.patterns, ['旧部署词']);
+});
+
+test('Ticket #19: target-verifying Eval-Gate blocks missing skill, dead guard, and truncated instinct; unified `harness evolve review` works end-to-end', (t) => {
+  const sb = makeSandbox(t, 'harness-evolve-t19-');
+  const projHash = memory.resolveProjectIdentity(sb.projA).projectHash;
+
+  // 1. Skill-route targeting a non-existent skill MUST be rejected by Eval-Gate with concrete reason
+  for (let i = 1; i <= 2; i += 1) {
+    evolve.observePattern({
+      cwd: sb.projA,
+      sessionId: `noskill-s${i}`,
+      type: 'user-correction',
+      summary: 'Route quantum prompts to ghost skill',
+      detail: {
+        proposalKind: 'skill-route',
+        pattern: 'ghost-skill-route',
+        routePatterns: ['量子编译'],
+        routeTokens: ['nonexistent-ghost-skill-xyz'],
+      },
+      env: sb.env,
+    });
+  }
+  const ghostProp = evolve.generateProposals({ cwd: sb.projA, minCount: 2, env: sb.env }).created.find((p) => p.kind === 'skill-route');
+  assert.ok(ghostProp);
+  const ghostGate = evolve.evaluateProposalGate(ghostProp, { cwd: sb.projA, repoRoot: REPO_ROOT, env: sb.env });
+  assert.equal(ghostGate.ok, false, 'Skill-route pointing to nonexistent skill must be blocked');
+  assert.ok(ghostGate.reasons.some((r) => /skill|exist|unroutable/i.test(r)), `Expected missing skill reason, got: ${ghostGate.reasons.join('; ')}`);
+
+  // 2. Never-triggering guard regex (contradictory lookahead) MUST be rejected by Eval-Gate
+  const deadGuardProp = evolve.saveProposal(
+    {
+      id: 'prop-dead-guard-t19',
+      clusterKey: 'user-correction:dead-guard',
+      projectHash: projHash,
+      targetProjectHash: projHash,
+      kind: 'guard-tuning',
+      scope: 'project',
+      version: 1,
+      status: 'pending',
+      title: 'guard-tuning: dead guard',
+      canonicalType: 'user-correction',
+      confidence: 0.85,
+      evidenceCount: 2,
+      sessions: ['dg-1', 'dg-2'],
+      projects: [projHash],
+      expectedGain: 'Never triggers',
+      estimatedTokenDelta: 0,
+      payload: {
+        rule: {
+          id: 'evolve-dead-guard',
+          matchType: 'bash',
+          pattern: '(?=kubectl)(?!kubectl)delete',
+          decision: 'block',
+          message: 'Impossible rule',
+        },
+      },
+      evidence: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      lastEval: null,
+    },
+    sb.env
+  );
+  const deadGate = evolve.evaluateProposalGate(deadGuardProp, { cwd: sb.projA, repoRoot: REPO_ROOT, env: sb.env });
+  assert.equal(deadGate.ok, false, 'Never-triggering guard rule must be rejected by Eval-Gate');
+  assert.ok(deadGate.reasons.some((r) => /never triggered|positive|target:guard/i.test(r)), `Expected dead guard reason, got: ${deadGate.reasons.join('; ')}`);
+
+  // 3. Instinct truncated/crowded out under real SessionStart budget MUST be rejected by Eval-Gate
+  for (let i = 1; i <= 2; i += 1) {
+    evolve.observePattern({
+      cwd: sb.projA,
+      sessionId: `trunc-s${i}`,
+      type: 'user-correction',
+      summary: 'Always verify DB lock timeout before running alter table',
+      detail: {
+        pattern: 'db-lock-timeout',
+        fixHint: 'Set lock_timeout before running ALTER TABLE on live Postgres tables.',
+      },
+      env: sb.env,
+    });
+  }
+  const instProp = evolve.generateProposals({ cwd: sb.projA, minCount: 2, env: sb.env }).created.find((p) => p.kind === 'instinct');
+  assert.ok(instProp);
+  const tightBudgetEnv = { ...sb.env, HARNESS_SESSION_START_MAX_CHARS: '120' };
+  const truncGate = evolve.evaluateProposalGate(instProp, { cwd: sb.projA, repoRoot: REPO_ROOT, env: tightBudgetEnv });
+  assert.equal(truncGate.ok, false, 'Instinct dropped/truncated under real SessionStart budget must be rejected');
+  assert.ok(truncGate.reasons.some((r) => /budget|truncated|crowded|SessionStart/i.test(r)), `Expected budget reason, got: ${truncGate.reasons.join('; ')}`);
+
+  // Under normal 8,000-char budget, the exact same instinct passes target rendering gate!
+  const normalGate = evolve.evaluateProposalGate(instProp, { cwd: sb.projA, repoRoot: REPO_ROOT, env: sb.env });
+  assert.equal(normalGate.ok, true, `Expected normal budget instinct to pass, reasons: ${normalGate.reasons.join('; ')}`);
+
+  // 4. Unified CLI `harness evolve review`: displays diff + Eval-Gate + approve/reject guidance, and supports --approve / --reject
+  const reviewHuman = runCli(['evolve', 'review', instProp.id, '--home', sb.homeDir], { cwd: sb.projA, env: sb.env });
+  assert.equal(reviewHuman.status, 0, reviewHuman.stderr);
+  assert.match(reviewHuman.stdout, /Planned Change/);
+  assert.match(reviewHuman.stdout, /Eval-Gate/i);
+  assert.match(reviewHuman.stdout, /--approve/);
+  assert.match(reviewHuman.stdout, /--reject/);
+
+  const reviewApprove = runCli(['evolve', 'review', instProp.id, '--approve', '--home', sb.homeDir, '--json'], { cwd: sb.projA, env: sb.env });
+  assert.equal(reviewApprove.status, 0, reviewApprove.stderr);
+  const approveJson = JSON.parse(reviewApprove.stdout);
+  assert.equal(approveJson.result.promoted, true);
+
+  const reviewReject = runCli(['evolve', 'review', deadGuardProp.id, '--reject', '--reason', 'Dead regex', '--home', sb.homeDir, '--json'], { cwd: sb.projA, env: sb.env });
+  assert.equal(reviewReject.status, 0, reviewReject.stderr);
+  const rejectJson = JSON.parse(reviewReject.stdout);
+  assert.equal(rejectJson.result.rejected, true);
+  assert.equal(evolve.getProposal(deadGuardProp.id, { env: sb.env }).status, 'rejected');
 });

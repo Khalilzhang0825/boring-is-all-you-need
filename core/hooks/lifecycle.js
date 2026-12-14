@@ -302,16 +302,34 @@ function handleSessionStart(event, options = {}) {
   const memory = getMemoryApi(options);
   const envMax = Number(env.HARNESS_SESSION_START_MAX_CHARS);
   const maxChars = Number.isFinite(envMax) && envMax > 0 ? envMax : 8000;
+  let rsiFooter = '';
+  try {
+    const { consumeNextSessionStartRsiNotice } = require('../evolve/proposals');
+    rsiFooter = consumeNextSessionStartRsiNotice({ cwd: event.cwd || process.cwd(), env });
+  } catch (err) {
+    if (env && env.HARNESS_DEBUG === '1') {
+      process.stderr.write(`[harness:session-start] RSI notice skipped: ${err.message}\n`);
+    }
+  }
   const bundle = memory.loadSessionStartBundle({
     cwd: event.cwd || process.cwd(),
     targetHost: event.host || 'claude',
     sessionId: (event && event.sessionId) || '',
+    footer: rsiFooter,
     maxChars,
     env,
   });
 
   let additionalContext = (bundle && bundle.text) || '';
-  if (additionalContext.length > maxChars) {
+  if (rsiFooter && !additionalContext.includes(rsiFooter)) {
+    additionalContext = fitFinalContextOutput({
+      sections: additionalContext
+        ? [{ id: 'bundle', priority: 50, renderOrder: 10, content: additionalContext, allowTruncate: true }]
+        : [],
+      footer: rsiFooter,
+      maxChars,
+    }).text;
+  } else if (additionalContext.length > maxChars) {
     additionalContext = fitFinalContextOutput({
       sections: [{ id: 'bundle', priority: 50, renderOrder: 10, content: additionalContext, allowTruncate: true }],
       maxChars,

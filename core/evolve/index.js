@@ -31,6 +31,7 @@ const {
   saveProposal,
   generateProposals,
   formatProposalDiff,
+  consumeNextSessionStartRsiNotice,
 } = require('./proposals');
 const { evaluateProposalGate } = require('./gate');
 
@@ -402,6 +403,50 @@ function rollbackProposal(id, { env = process.env } = {}) {
 }
 
 /**
+ * Unified review workflow: show diff + live Eval-Gate verification, and optionally approve or reject.
+ */
+function reviewProposal(
+  id = '',
+  { cwd = process.cwd(), repoRoot, action = 'inspect', reason = 'Rejected during review', env = process.env } = {}
+) {
+  let proposal = id ? getProposal(id, { env }) : null;
+  if (!id) {
+    const identity = resolveProjectIdentity(cwd);
+    const pending = listProposals({ status: 'pending', env });
+    proposal =
+      pending.find((p) => p.targetProjectHash === identity.projectHash || p.projectHash === identity.projectHash) ||
+      pending[0] ||
+      null;
+    if (!proposal) {
+      return { ok: true, pending: 0, proposal: null, diff: '', gate: null, action, result: null };
+    }
+  }
+  if (!proposal) {
+    throw new Error(`Proposal not found: ${id}`);
+  }
+
+  const diff = formatProposalDiff(proposal, { env });
+  const gate = evaluateProposalGate(proposal, { cwd, repoRoot, env, persistTelemetry: true });
+
+  let result = null;
+  if (action === 'approve' || action === 'promote') {
+    result = promoteProposal(proposal.id, { cwd, repoRoot, env });
+  } else if (action === 'reject') {
+    result = rejectProposal(proposal.id, { reason, env });
+  }
+
+  return {
+    ok: action === 'approve' || action === 'promote' ? Boolean(result && result.promoted) : true,
+    pending: listProposals({ status: 'pending', env }).length,
+    proposal: (result && result.proposal) || proposal,
+    diff,
+    gate,
+    action,
+    result,
+  };
+}
+
+/**
  * Build compact Governed RSI telemetry summary for `harness hud`.
  */
 function getEvolveSummary({ cwd = process.cwd(), env = process.env } = {}) {
@@ -453,10 +498,12 @@ module.exports = {
   validateProposalPayload,
   loadEffectiveOverrides,
   formatProposalDiff,
+  consumeNextSessionStartRsiNotice,
   evaluateProposalGate,
   promoteProposal,
   rejectProposal,
   rollbackProposal,
+  reviewProposal,
   readOverrides,
   writeOverrides,
   getEvolveSummary,

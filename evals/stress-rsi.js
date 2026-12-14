@@ -253,6 +253,14 @@ async function run30SessionGovernanceStress() {
     const projDir = path.join(govRoot, 'proj');
     fs.mkdirSync(dataDir, { recursive: true });
     fs.mkdirSync(projDir, { recursive: true });
+    // Seed a real target workspace skill for canary-rollout so target-verifying Eval-Gate validates skill existence & lift
+    const k8sSkillDir = path.join(projDir, '.agents', 'skills', 'k8s-release');
+    fs.mkdirSync(k8sSkillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(k8sSkillDir, 'SKILL.md'),
+      '---\nname: k8s-release\nkeywords: [kubernetes, rollout, helm]\ntags: [ops, deploy]\n---\n# K8s Release\n',
+      'utf8'
+    );
     const env = {
       ...process.env,
       HOME: govRoot,

@@ -35,6 +35,77 @@ function getTelemetryPath(env = process.env) {
   return path.join(getEvolveRoot(env), 'telemetry.json');
 }
 
+function getSurfacingPath(env = process.env) {
+  return path.join(getEvolveRoot(env), 'surfacing.json');
+}
+
+function readSurfacingState(env = process.env) {
+  const filePath = getSurfacingPath(env);
+  if (!fs.existsSync(filePath)) return {};
+  const parsed = tryParseJson(fs.readFileSync(filePath, 'utf8'));
+  return parsed.ok && parsed.value && typeof parsed.value === 'object' ? parsed.value : {};
+}
+
+function writeSurfacingState(map, env = process.env) {
+  const filePath = getSurfacingPath(env);
+  atomicWriteFile(filePath, `${JSON.stringify(map || {}, null, 2)}\n`);
+  return filePath;
+}
+
+function buildProposalEvidenceKey(proposal) {
+  const version = Number(proposal && proposal.version) || 1;
+  const count = Number(proposal && proposal.evidenceCount) || 0;
+  const sessCount = Array.isArray(proposal && proposal.sessions) ? proposal.sessions.length : 0;
+  return `${version}:${count}:${sessCount}`;
+}
+
+/**
+ * Return a single concise one-line RSI notice for the top mature unsurfaced pending proposal
+ * belonging to `cwd`, recording its evidence fingerprint so identical evidence does not spam.
+ */
+function consumeNextSessionStartRsiNotice({ cwd = process.cwd(), env = process.env } = {}) {
+  if (env && env.HARNESS_EVOLVE_OVERRIDES === 'off') {
+    return '';
+  }
+  const identity = resolveProjectIdentity(cwd);
+  const pending = listProposals({ status: 'pending', env }).filter((p) => {
+    const isForProject =
+      p.scope === 'global' ||
+      p.targetProjectHash === identity.projectHash ||
+      (!p.targetProjectHash && p.projectHash === identity.projectHash);
+    if (!isForProject) return false;
+    const sessCount = Array.isArray(p.sessions) ? p.sessions.length : 0;
+    const evCount = Number(p.evidenceCount) || 0;
+    return sessCount >= 2 || evCount >= 2;
+  });
+  if (pending.length === 0) {
+    return '';
+  }
+
+  const surfacing = readSurfacingState(env);
+  const unsurfaced = pending.filter((p) => surfacing[p.id] !== buildProposalEvidenceKey(p));
+  if (unsurfaced.length === 0) {
+    return '';
+  }
+
+  unsurfaced.sort((a, b) => {
+    if ((b.confidence || 0) !== (a.confidence || 0)) return (b.confidence || 0) - (a.confidence || 0);
+    return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+  });
+
+  const top = unsurfaced[0];
+  surfacing[top.id] = buildProposalEvidenceKey(top);
+  writeSurfacingState(surfacing, env);
+
+  const sessionCount = Array.isArray(top.sessions) && top.sessions.length > 0
+    ? top.sessions.length
+    : (Number(top.evidenceCount) || 2);
+  const extraCount = unsurfaced.length - 1;
+  const extraText = extraCount > 0 ? `, +${extraCount} more` : '';
+  const targetLabel = top.scope === 'global' ? `global/${identity.projectName}` : identity.projectName;
+  return `[Governed RSI] Pending proposal ${top.id} (project=${targetLabel}, sessions=${sessionCount}${extraText}) — run \`harness evolve review ${top.id}\` to inspect, approve, or reject.`;
+}
+
 /**
  * Deterministic token estimate (conservative for mixed English/CJK UTF-8 text).
  * @param {string} text
@@ -493,6 +564,8 @@ module.exports = {
   getSnapshotsDir,
   getOverridesPath,
   getTelemetryPath,
+  getSurfacingPath,
+  consumeNextSessionStartRsiNotice,
   buildProposalDedupeKey,
   validateProposalPayload,
   isOverrideEffectiveForProject,

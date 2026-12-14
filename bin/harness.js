@@ -301,7 +301,7 @@ function handleEvolveCommand(positionals, opts, env) {
   const cwd = process.cwd();
 
   if (!sub) {
-    throw new Error('Missing evolve subcommand: observe|propose|list|diff|eval|promote|reject|rollback');
+    throw new Error('Missing evolve subcommand: observe|propose|list|diff|eval|review|promote|reject|rollback');
   }
 
   if (sub === 'observe') {
@@ -411,6 +411,48 @@ function handleEvolveCommand(positionals, opts, env) {
       }
     }
     if (!gate.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (sub === 'review') {
+    const id = positionals[1] || '';
+    const action = (opts.approve || opts.promote)
+      ? 'approve'
+      : (opts.reject ? 'reject' : 'inspect');
+    const reason = typeof opts.reason === 'string' ? opts.reason : 'Rejected during review';
+    const res = evolve.reviewProposal(id, { cwd, repoRoot: REPO_ROOT, action, reason, env });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    if (!res.proposal) {
+      console.log('No pending proposals to review.');
+      return;
+    }
+    console.log(res.diff);
+    console.log('');
+    console.log(`Eval-Gate: ${res.gate.ok ? 'PASS' : 'BLOCK'} (${res.gate.passed}/${res.gate.total}, ${res.gate.passRate}%)`);
+    for (const c of res.gate.checks) {
+      console.log(`  [${c.ok ? 'PASS' : 'FAIL'}] ${c.name}: ${c.detail}`);
+    }
+    if (action === 'approve') {
+      if (res.result && res.result.promoted) {
+        console.log(`\nApproved & promoted ${res.proposal.id} -> ${res.result.appliedTarget || 'active'}`);
+      } else {
+        console.log(`\nBLOCKED promotion of ${res.proposal.id}:`);
+        for (const r of (res.gate && res.gate.reasons) || []) {
+          console.log(`  - ${r}`);
+        }
+        process.exitCode = 1;
+      }
+    } else if (action === 'reject') {
+      console.log(`\nRejected ${res.proposal.id}: ${reason}`);
+    } else {
+      console.log('\nActions:');
+      console.log(`  Approve: harness evolve review ${res.proposal.id} --approve`);
+      console.log(`  Reject:  harness evolve review ${res.proposal.id} --reject --reason "<reason>"`);
+    }
     return;
   }
 

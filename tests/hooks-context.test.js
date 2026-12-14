@@ -1717,3 +1717,66 @@ test('Ticket #16: failed edits stay out of Stop batch list, skill hints cap at 1
   );
   assert.equal(preInvSame.additionalContext, '', 'PreInvocation must deduplicate same prompt already routed by UserPromptSubmit');
 });
+
+test('Ticket #19: SessionStart appends one-line RSI notice for mature pending proposals, deduplicates same evidence, and stays silent after rejection', (t) => {
+  const dataDir = makeTempDir('harness-t19-rsi-data-');
+  const projA = makeTempDir('harness-t19-rsi-projA-');
+  const projB = makeTempDir('harness-t19-rsi-projB-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projA, { recursive: true, force: true });
+    fs.rmSync(projB, { recursive: true, force: true });
+  });
+
+  const evolve = require('../core/evolve');
+  const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
+
+  // Create a mature pending proposal in projA (2 independent sessions)
+  for (let i = 1; i <= 2; i += 1) {
+    evolve.observePattern({
+      cwd: projA,
+      sessionId: `t19-s${i}`,
+      type: 'user-correction',
+      summary: 'Always verify Redis TTL on cache writes',
+      detail: { pattern: 'redis-ttl-check', fixHint: 'Always pass explicit EX TTL when writing Redis cache keys.' },
+      env,
+    });
+  }
+  const prop = evolve.generateProposals({ cwd: projA, minCount: 2, env }).created[0];
+  assert.ok(prop);
+
+  // 1. First SessionStart in projA appends a single-line RSI prompt containing proposal ID, project, and session count
+  const start1 = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 't19-next-1', cwd: projA },
+    { env }
+  );
+  const rsiLines1 = start1.additionalContext.split('\n').filter((l) => l.includes('[Governed RSI]'));
+  assert.equal(rsiLines1.length, 1, `Expected 1-line RSI prompt, got:\n${start1.additionalContext}`);
+  assert.ok(rsiLines1[0].includes(prop.id), 'Must include proposal ID');
+  assert.ok(rsiLines1[0].includes(path.basename(projA)), 'Must include target project name');
+  assert.match(rsiLines1[0], /2/, 'Must include recurring session count');
+  assert.ok(start1.additionalContext.length <= 8000);
+
+  // 2. Second SessionStart with same evidence does NOT repeat the notice
+  const start2 = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 't19-next-2', cwd: projA },
+    { env }
+  );
+  assert.doesNotMatch(start2.additionalContext, /\[Governed RSI\]/, 'Same evidence must not repeat RSI notice');
+
+  // 3. Project B must NOT see Project A's project-scoped proposal
+  const startProjB = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 't19-projb', cwd: projB },
+    { env }
+  );
+  assert.doesNotMatch(startProjB.additionalContext, /\[Governed RSI\]/);
+
+  // 4. Rejecting proposal keeps it silent until new evidence arrives
+  evolve.rejectProposal(prop.id, { reason: 'Not needed now', env });
+  evolve.generateProposals({ cwd: projA, minCount: 2, env });
+  const startAfterReject = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 't19-after-reject', cwd: projA },
+    { env }
+  );
+  assert.doesNotMatch(startAfterReject.additionalContext, /\[Governed RSI\]/, 'Rejected proposal must stay silent without new evidence');
+});
