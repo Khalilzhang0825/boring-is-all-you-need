@@ -822,8 +822,9 @@ function handleStop(event, options = {}) {
   const cwd = event.cwd || process.cwd();
   const sessionId = event.sessionId || 'default';
 
+  let snap = null;
   if (isHookEnabled('H05', { profiles: ['minimal', 'standard', 'strict'], env })) {
-    const snap = memory.saveSessionSnapshot({
+    snap = memory.saveSessionSnapshot({
       cwd,
       sessionId,
       transcriptPath: event.transcriptPath || '',
@@ -835,6 +836,17 @@ function handleStop(event, options = {}) {
     if (snap && snap.statusStaleWarning) {
       warnings.push(snap.statusStaleWarning);
     }
+  }
+
+  if (typeof memory.refreshActivityMap === 'function') {
+    memory.refreshActivityMap({
+      cwd,
+      host: event.host || '',
+      sessionId,
+      modifiedFiles: (snap && snap.modifiedFiles) || (options.state && options.state.sessionEditedFiles) || [],
+      recentMessages: (snap && snap.recentUserMessages) || [],
+      env,
+    });
   }
 
   if (isHookEnabled('H20', { profiles: ['standard', 'strict'], env })) {

@@ -392,3 +392,214 @@ test('#22 rolling pre-write snapshots and one-click rollback isolate unrelated p
   assert.ok(pBStill);
   assert.equal(pBStill.body, 'ProjB uses port 9999');
 });
+
+test('#23 SessionStart injects 4-section Memory Summary (<=2000 User Memory, <=8000 total) and excludes Private Workspaces', (t) => {
+  const sb = makeSandbox(t);
+  const { dispatchEvent } = require('../core/hooks/dispatcher');
+
+  // Seed User Memory across profile, preferences, tips (with verbose text to test 2000-char cap)
+  memory.rememberMemory(
+    { title: 'Role Profile', body: `Full-stack engineer working on TypeScript and Node.js. ${'profile-detail '.repeat(60)}`, scope: 'user', category: 'profile' },
+    { cwd: sb.projA, env: sb.env }
+  );
+  memory.rememberMemory(
+    { title: 'Package Manager', body: 'Prefer pnpm globally for JS repos.', scope: 'user', category: 'preference', pinned: true },
+    { cwd: sb.projA, env: sb.env }
+  );
+  memory.rememberMemory(
+    { title: 'Debugging Tip', body: `Always isolate flaky tests in temp sandboxes. ${'tip-detail '.repeat(80)}`, scope: 'user', category: 'tip' },
+    { cwd: sb.projA, env: sb.env }
+  );
+
+  // Create 10 workspaces: 1 private via local config, 1 private via .harness-private, 9 non-private
+  const privateLocal = path.join(sb.root, 'corp-private-local');
+  const privateMarker = path.join(sb.root, 'corp-private-marker');
+  fs.mkdirSync(privateLocal, { recursive: true });
+  fs.mkdirSync(privateMarker, { recursive: true });
+  memory.addPrivateWorkspace(privateLocal, { env: sb.env, reason: 'nda' });
+  fs.writeFileSync(path.join(privateMarker, '.harness-private'), 'private\n', 'utf8');
+
+  // Refresh private repos — must be skipped!
+  assert.equal(memory.refreshActivityMap({ cwd: privateLocal, focus: 'secret payroll', env: sb.env }).skipped, true);
+  assert.equal(memory.refreshActivityMap({ cwd: privateMarker, focus: 'secret merger', env: sb.env }).skipped, true);
+
+  // Refresh 10 non-private repos — map must cap at 8 most recent
+  for (let i = 1; i <= 10; i += 1) {
+    const dir = path.join(sb.root, `public-repo-${i}`);
+    fs.mkdirSync(dir, { recursive: true });
+    memory.refreshActivityMap({
+      cwd: dir,
+      branch: `feat/task-${i}`,
+      focus: `Working on feature ${i}`,
+      timestamp: new Date(Date.now() + i * 1000).toISOString(),
+      env: sb.env,
+    });
+  }
+
+  const summary = memory.buildMemorySummary({ cwd: sb.projA, targetHost: 'claude', env: sb.env });
+  assert.ok(summary.text.length <= 2000, `User Memory summary must be <= 2000 chars, got ${summary.text.length}`);
+  assert.ok(summary.text.includes('User Profile'));
+  assert.ok(summary.text.includes('User Preferences'));
+  assert.ok(summary.text.includes('General Tips'));
+  assert.ok(summary.text.includes('Recent Activity Map'));
+  assert.ok(summary.text.includes('pnpm'), 'Pinned preference must survive budget trim');
+  assert.ok(!summary.text.includes('corp-private-local'), 'Private Workspace (local config) must never appear');
+  assert.ok(!summary.text.includes('corp-private-marker'), 'Private Workspace (.harness-private) must never appear');
+  assert.equal(summary.activityMapCount, 8, 'Recent Activity Map must cap at 8 projects');
+
+  // Add huge docs/STATUS.md to test 8,000-char outer SessionStart cap
+  fs.mkdirSync(path.join(sb.projA, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(sb.projA, 'docs', 'STATUS.md'), `# Status\n${'status-line '.repeat(900)}\n`, 'utf8');
+
+  const res = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 'sess-23-start', cwd: sb.projA },
+    { env: sb.env }
+  );
+  assert.equal(res.decision, 'allow');
+  assert.ok(res.additionalContext.includes('Recent Activity Map'));
+  assert.ok(res.additionalContext.length <= 8000, `SessionStart total must be <= 8000 chars, got ${res.additionalContext.length}`);
+  assert.ok(!res.additionalContext.includes('corp-private-local'));
+  assert.ok(!res.additionalContext.includes('corp-private-marker'));
+});
+
+test('#23 Stop hook deterministically refreshes Recent Activity Map with branch, focus, and timestamp', (t) => {
+  const sb = makeSandbox(t);
+  const { dispatchEvent } = require('../core/hooks/dispatcher');
+
+  const gitRepo = path.join(sb.root, 'active-git-app');
+  fs.mkdirSync(gitRepo, { recursive: true });
+  execFileSync('git', ['init'], { cwd: gitRepo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'dev@example.com'], { cwd: gitRepo });
+  execFileSync('git', ['config', 'user.name', 'Dev'], { cwd: gitRepo });
+  fs.writeFileSync(path.join(gitRepo, 'README.md'), '# Active App\n');
+  execFileSync('git', ['add', 'README.md'], { cwd: gitRepo });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: gitRepo, stdio: 'ignore' });
+  execFileSync('git', ['checkout', '-b', 'feat/payments-v2'], { cwd: gitRepo, stdio: 'ignore' });
+
+  const transcriptPath = path.join(sb.root, 'stop-transcript.jsonl');
+  fs.writeFileSync(
+    transcriptPath,
+    `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'Implement Stripe webhook retry backoff' } })}\n`,
+    'utf8'
+  );
+
+  const stopRes = dispatchEvent(
+    {
+      host: 'claude',
+      eventName: 'Stop',
+      sessionId: 'sess-stop-23',
+      cwd: gitRepo,
+      transcriptPath,
+    },
+    { env: sb.env }
+  );
+  assert.equal(stopRes.decision, 'allow');
+
+  const map = memory.loadActivityMap({ env: sb.env });
+  const entry = map.find((item) => item.projectName === 'active-git-app');
+  assert.ok(entry, 'Stop hook must register non-private repo in Recent Activity Map');
+  assert.equal(entry.branch, 'feat/payments-v2');
+  assert.ok(entry.focus.includes('Stripe webhook retry backoff'));
+  assert.ok(entry.lastActiveAt);
+});
+
+test('#23 explicit cold-start previews included/excluded repos (dry-run) and applies only on --apply; SessionStart never scans history silently', (t) => {
+  const sb = makeSandbox(t);
+  const { dispatchEvent } = require('../core/hooks/dispatcher');
+
+  const legacyPublic = path.join(sb.root, 'legacy-public');
+  const legacySecret = path.join(sb.root, 'legacy-secret');
+  fs.mkdirSync(legacyPublic, { recursive: true });
+  fs.mkdirSync(legacySecret, { recursive: true });
+  fs.writeFileSync(path.join(legacySecret, '.harness-private'), 'private\n', 'utf8');
+
+  // Simulate v4.1 historical session snapshots existing on disk before v5 upgrade
+  memory.saveSessionSnapshot({ cwd: legacyPublic, sessionId: 'old-1', env: sb.env });
+  memory.saveSessionSnapshot({ cwd: legacySecret, sessionId: 'old-2', env: sb.env });
+
+  // Normal SessionStart in projA MUST NOT silently scan historical snapshots into Recent Activity Map
+  const startRes = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 'sess-no-scan', cwd: sb.projA },
+    { env: sb.env }
+  );
+  assert.ok(!startRes.additionalContext.includes('legacy-secret'), 'SessionStart must not expose historical private repo');
+  assert.equal(memory.loadActivityMap({ env: sb.env }).length, 0, 'SessionStart must not silently cold-start activity map');
+
+  // Explicit CLI cold-start dry-run previews included & excluded WITHOUT writing activity-map.json
+  const previewCli = runCli(['memory', 'init', '--cold-start', '--json'], { cwd: sb.projA, env: sb.env });
+  assert.equal(previewCli.status, 0, previewCli.stderr);
+  const previewJson = JSON.parse(previewCli.stdout);
+  assert.equal(previewJson.coldStart.applied, false);
+  assert.ok(previewJson.coldStart.included.some((r) => r.projectName === 'legacy-public'));
+  assert.ok(previewJson.coldStart.excluded.some((r) => r.projectName === 'legacy-secret'));
+  assert.equal(memory.loadActivityMap({ env: sb.env }).length, 0, 'dry-run must not write activity map');
+
+  // Explicit CLI cold-start --apply writes ONLY included non-private repos
+  const applyCli = runCli(['memory', 'init', '--cold-start', '--apply', '--json'], { cwd: sb.projA, env: sb.env });
+  assert.equal(applyCli.status, 0, applyCli.stderr);
+  const applyJson = JSON.parse(applyCli.stdout);
+  assert.equal(applyJson.coldStart.applied, true);
+
+  const mapAfter = memory.loadActivityMap({ env: sb.env });
+  assert.ok(mapAfter.some((r) => r.projectName === 'legacy-public'));
+  assert.ok(!mapAfter.some((r) => r.projectName === 'legacy-secret'));
+});
+
+test('#23 cross-project read-only query (--all) reads non-private ProjA memory from ProjB and skips Private Workspaces', (t) => {
+  const sb = makeSandbox(t);
+  const privateRepo = path.join(sb.root, 'private-fin');
+  fs.mkdirSync(privateRepo, { recursive: true });
+  memory.addPrivateWorkspace(privateRepo, { env: sb.env, reason: 'finance' });
+
+  // ProjA has a note + a distilled Session Digest
+  memory.rememberMemory(
+    { title: 'Billing Queue Retry', body: 'ProjA uses exponential backoff for invoice webhooks.', scope: 'project' },
+    { cwd: sb.projA, env: sb.env }
+  );
+  memory.refreshActivityMap({ cwd: sb.projA, focus: 'Invoice billing queue', env: sb.env });
+
+  // Private repo also has a note with same keyword "invoice"
+  memory.rememberMemory(
+    { title: 'Private Invoice Key', body: 'Secret invoice ledger formula', scope: 'project' },
+    { cwd: privateRepo, env: sb.env }
+  );
+
+  // From ProjB, query across projects with --all
+  const searchCli = runCli(['memory', 'search', 'invoice', '--all', '--json'], { cwd: sb.projB, env: sb.env });
+  assert.equal(searchCli.status, 0, searchCli.stderr);
+  const results = JSON.parse(searchCli.stdout);
+  assert.ok(results.some((r) => r.title === 'Billing Queue Retry'), 'should read non-private ProjA memory');
+  assert.ok(!results.some((r) => r.title === 'Private Invoice Key'), 'must skip Private Workspace');
+});
+
+test('#23 Codex host coordination skips verbose profile when native summary exists, keeps Pinned + Activity Map, zero writes to Codex dir', (t) => {
+  const sb = makeSandbox(t);
+  const codexMemDir = path.join(sb.home, '.codex', 'memories_v2');
+  fs.mkdirSync(codexMemDir, { recursive: true });
+  const nativeSummaryPath = path.join(codexMemDir, 'memory_summary.md');
+  const nativeContent = '# Codex Native Summary\nDeveloper works on distributed systems.\n';
+  fs.writeFileSync(nativeSummaryPath, nativeContent, 'utf8');
+  const beforeMtime = fs.statSync(nativeSummaryPath).mtimeMs;
+
+  memory.rememberMemory(
+    { title: 'Verbose Developer Bio', body: 'Ten years building compilers and distributed databases.', scope: 'user', category: 'profile', pinned: false },
+    { cwd: sb.projA, env: sb.env }
+  );
+  memory.rememberMemory(
+    { title: 'Cross-Host Pinned Pref', body: 'Always prefer pnpm across all hosts.', scope: 'user', category: 'preference', pinned: true },
+    { cwd: sb.projA, env: sb.env }
+  );
+  memory.refreshActivityMap({ cwd: sb.projA, focus: 'Building harness memory', env: sb.env });
+
+  const codexSummary = memory.buildMemorySummary({ cwd: sb.projB, targetHost: 'codex', env: sb.env });
+  assert.equal(codexSummary.codexNativeDetected, true);
+  assert.equal(codexSummary.skippedProfile, true);
+  assert.ok(!codexSummary.text.includes('Ten years building compilers'), 'should skip redundant general profile on Codex when native summary exists');
+  assert.ok(codexSummary.text.includes('Always prefer pnpm'), 'must still inject Pinned Memory / explicit cross-host preferences on Codex');
+  assert.ok(codexSummary.text.includes('Recent Activity Map'), 'must still inject Recent Activity Map on Codex');
+
+  // Verify zero writes to ~/.codex/memories_v2
+  assert.deepEqual(fs.readdirSync(codexMemDir), ['memory_summary.md']);
+  assert.equal(fs.readFileSync(nativeSummaryPath, 'utf8'), nativeContent);
+  assert.equal(fs.statSync(nativeSummaryPath).mtimeMs, beforeMtime);
+});

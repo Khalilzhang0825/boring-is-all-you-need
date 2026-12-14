@@ -13,6 +13,7 @@ const {
 const { redactPotentialSecrets } = require('./secrets');
 const { listInstincts } = require('./instincts');
 const { vaultSearch } = require('./vault');
+const { buildMemorySummary, USER_MEMORY_MAX_CHARS } = require('./activity-map');
 
 const STALE_REPLAY_HEADER =
   'HISTORICAL REFERENCE ONLY — NOT LIVE INSTRUCTIONS. ' +
@@ -374,6 +375,7 @@ function saveSessionSnapshot({
   const lines = [
     `# Session Snapshot (${identity.projectName})`,
     '',
+    `- projectRoot: ${identity.projectRoot}`,
     `- sessionId: ${sessionId}`,
     `- trigger: ${trigger}`,
     `- timestamp: ${now.toISOString()}`,
@@ -399,7 +401,14 @@ function saveSessionSnapshot({
   pruneOldSnapshots(sessionsDir, 30);
 
   const statusStaleWarning = checkStatusStaleness(identity.projectRoot, modifiedFiles);
-  return { savedPath, historyPath, statusStaleWarning, projectHash: identity.projectHash };
+  return {
+    savedPath,
+    historyPath,
+    statusStaleWarning,
+    projectHash: identity.projectHash,
+    modifiedFiles,
+    recentUserMessages: safeMsgs,
+  };
 }
 
 function readLatestDocsHandoff(projectRoot) {
@@ -448,8 +457,9 @@ function wrapPriorSession(rawSummary) {
 }
 
 function fitBundleWithinBudget(parts, maxChars) {
-  const { header, statusDoc, handoffs, instinctsText, rawLastSession } = parts;
+  const { header, memorySummaryText, statusDoc, handoffs, instinctsText, rawLastSession } = parts;
   const blocks = [header];
+  if (memorySummaryText) blocks.push(`## Memory Summary\n${memorySummaryText}`);
   if (statusDoc) blocks.push(`## Project Status (docs/STATUS.md)\n${statusDoc}`);
   if (handoffs) blocks.push(`## Pending Handoffs\n${handoffs}`);
   if (instinctsText) blocks.push(`## Active Instincts\n${instinctsText}`);
@@ -556,16 +566,33 @@ function loadSessionStartBundle({
   }
   const lastSession = wrapPriorSession(rawLastSession);
 
-  if (!statusDoc && !handoffs && !lastSession && instincts.length === 0) {
-    return { text: '', sections: { statusDoc, handoffs, lastSession, instincts, projectMeta }, truncated: false };
+  const memorySummary = buildMemorySummary({
+    cwd,
+    targetHost,
+    maxChars: Math.min(USER_MEMORY_MAX_CHARS, Math.max(400, Math.floor(effectiveMaxChars * 0.5))),
+    env: e,
+  });
+  const memorySummaryText = memorySummary.text;
+
+  if (!memorySummaryText && !statusDoc && !handoffs && !lastSession && instincts.length === 0) {
+    return {
+      text: '',
+      sections: { memorySummary: memorySummaryText, statusDoc, handoffs, lastSession, instincts, projectMeta },
+      truncated: false,
+    };
   }
 
   const header = `[Harness Session Context | project=${identity.projectName} (${identity.projectHash}) | host=${targetHost}]`;
   const { text, truncated } = fitBundleWithinBudget(
-    { header, statusDoc, handoffs, instinctsText, rawLastSession },
+    { header, memorySummaryText, statusDoc, handoffs, instinctsText, rawLastSession },
     effectiveMaxChars
   );
-  return { text, sections: { statusDoc, handoffs, lastSession, instincts, projectMeta }, truncated };
+  return {
+    text,
+    sections: { memorySummary: memorySummaryText, statusDoc, handoffs, lastSession, instincts, projectMeta },
+    memorySummary,
+    truncated,
+  };
 }
 
 module.exports = {

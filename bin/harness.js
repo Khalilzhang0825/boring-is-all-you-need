@@ -135,7 +135,22 @@ function handleMemoryCommand(positionals, opts, env) {
     const initialized = memory.initTwoTierStorage({ cwd, env });
     const dataDir = initialized.dataDir;
     const doctorRes = memory.vaultDoctor({ cwd, env });
-    console.log(opts.json ? JSON.stringify({ dataDir, initialized, doctor: doctorRes }, null, 2) : `Initialized harness memory at ${dataDir} (ok=${doctorRes.ok})`);
+    let coldStart = null;
+    if (opts['cold-start'] || opts.bootstrap) {
+      coldStart = opts.apply
+        ? memory.applyColdStartActivityMap({ env })
+        : memory.previewColdStartActivityMap({ env });
+    }
+    if (opts.json) {
+      console.log(JSON.stringify({ dataDir, initialized, coldStart, doctor: doctorRes }, null, 2));
+    } else {
+      console.log(`Initialized harness memory at ${dataDir} (ok=${doctorRes.ok})`);
+      if (coldStart) {
+        console.log(`Cold-Start Activity Map (${coldStart.applied ? 'APPLIED' : 'DRY-RUN preview — re-run with --apply to write'}):`);
+        console.log(`  Included (${coldStart.included.length}): ${coldStart.included.map((r) => r.projectName).join(', ') || 'none'}`);
+        console.log(`  Excluded Private (${coldStart.excluded.length}): ${coldStart.excluded.map((r) => `${r.projectName} (${r.reason})`).join(', ') || 'none'}`);
+      }
+    }
     if (!doctorRes.ok) process.exitCode = 1;
     return;
   }
@@ -318,6 +333,17 @@ function handleMemoryCommand(positionals, opts, env) {
       if (!Number.isFinite(limit) || limit <= 0) {
         throw new Error(`Invalid --limit value: ${opts.limit}`);
       }
+    }
+    if (opts.all || opts.project) {
+      const results = memory.queryCrossProjectMemory(query, {
+        cwd,
+        project: typeof opts.project === 'string' ? opts.project : '',
+        all: Boolean(opts.all),
+        limit,
+        env,
+      });
+      console.log(JSON.stringify(results, null, 2));
+      return;
     }
     const results = memory.vaultSearch(query, {
       cwd,
