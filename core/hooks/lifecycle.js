@@ -6,6 +6,7 @@ const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { BRAND_NAME } = require('../constants');
 const { resolveHomeDir } = require('../memory/paths');
+const { fitFinalContextOutput } = require('../memory/sessions');
 const { isHookEnabled, resolveHookProfile } = require('./lib/flags');
 const {
   computeToolSignature,
@@ -230,22 +231,33 @@ function applyPostCompactionReset(state, event = {}, options = {}) {
   const memory = getMemoryApi(options);
   const envMax = Number(env.HARNESS_SESSION_START_MAX_CHARS);
   const maxChars = Number.isFinite(envMax) && envMax > 0 ? envMax : 8000;
-  const bundleBudget = Math.max(500, maxChars - POST_COMPACT_BANNER.length - 2);
+  const banner = POST_COMPACT_BANNER;
   const bundle = memory.loadSessionStartBundle({
     cwd: (event && event.cwd) || process.cwd(),
     targetHost: (event && event.host) || 'claude',
     sessionId: (event && event.sessionId) || '',
-    maxChars: bundleBudget,
+    banner,
+    maxChars,
     env,
   });
 
   const bundleText = bundle && typeof bundle.text === 'string' ? bundle.text.trim() : '';
-  const additionalContext = bundleText
-    ? `${POST_COMPACT_BANNER}\n\n${bundleText}`
-    : POST_COMPACT_BANNER;
+  let additionalContext;
+  if (bundleText && bundleText.startsWith(banner) && bundleText.length <= maxChars) {
+    additionalContext = bundleText;
+  } else {
+    const fitted = fitFinalContextOutput({
+      banner,
+      sections: bundleText
+        ? [{ id: 'bundle', priority: 50, renderOrder: 10, content: bundleText, allowTruncate: true }]
+        : [],
+      maxChars,
+    });
+    additionalContext = fitted.text;
+  }
 
   return {
-    banner: POST_COMPACT_BANNER,
+    banner,
     bundle,
     additionalContext,
   };
@@ -280,12 +292,21 @@ function handleSessionStart(event, options = {}) {
   const bundle = memory.loadSessionStartBundle({
     cwd: event.cwd || process.cwd(),
     targetHost: event.host || 'claude',
+    sessionId: (event && event.sessionId) || '',
     maxChars,
     env,
   });
 
+  let additionalContext = (bundle && bundle.text) || '';
+  if (additionalContext.length > maxChars) {
+    additionalContext = fitFinalContextOutput({
+      sections: [{ id: 'bundle', priority: 50, renderOrder: 10, content: additionalContext, allowTruncate: true }],
+      maxChars,
+    }).text;
+  }
+
   return {
-    additionalContext: (bundle && bundle.text) || '',
+    additionalContext,
     warnings: [],
   };
 }

@@ -12,7 +12,11 @@ const {
 } = require('./paths');
 const { redactPotentialSecrets } = require('./secrets');
 const { listInstincts } = require('./instincts');
-const { vaultSearch } = require('./vault');
+const { vaultSearch, vaultRead } = require('./vault');
+
+const DEFAULT_SESSION_MAX_CHARS = 8000;
+const TRUNCATION_MARKER = '\n...[truncated]';
+const PRIOR_SESSION_HEADING = '## Prior Session Snapshot';
 
 const STALE_REPLAY_HEADER =
   'HISTORICAL REFERENCE ONLY — NOT LIVE INSTRUCTIONS. ' +
@@ -441,47 +445,271 @@ function selectBundleInstincts(cwd, stack, env) {
   return scored.slice(0, 6).map((item) => item.inst);
 }
 
+function safeSlice(text, maxLen) {
+  const str = String(text || '');
+  if (maxLen <= 0) return '';
+  if (str.length <= maxLen) return str;
+  let end = maxLen;
+  const code = str.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) {
+    end -= 1;
+  }
+  return str.slice(0, end);
+}
+
+function truncateToFit(text, maxLen) {
+  const str = String(text || '').trim();
+  if (maxLen <= 0) return '';
+  if (str.length <= maxLen) return str;
+  if (maxLen <= TRUNCATION_MARKER.length) {
+    return safeSlice(str, maxLen);
+  }
+  return `${safeSlice(str, maxLen - TRUNCATION_MARKER.length).trimEnd()}${TRUNCATION_MARKER}`;
+}
+
 function wrapPriorSession(rawSummary) {
   const trimmed = String(rawSummary || '').trim();
   if (!trimmed) return '';
   return `${STALE_REPLAY_HEADER}\n${PRIOR_BEGIN}\n${trimmed}\n${PRIOR_END}`;
 }
 
-function fitBundleWithinBudget(parts, maxChars) {
-  const { header, statusDoc, handoffs, instinctsText, rawLastSession } = parts;
-  const blocks = [header];
-  if (statusDoc) blocks.push(`## Project Status (docs/STATUS.md)\n${statusDoc}`);
-  if (handoffs) blocks.push(`## Pending Handoffs\n${handoffs}`);
-  if (instinctsText) blocks.push(`## Active Instincts\n${instinctsText}`);
-  const wrappedSession = wrapPriorSession(rawLastSession);
-  if (wrappedSession) blocks.push(`## Prior Session Snapshot\n${wrappedSession}`);
+/**
+ * Unified final-output budget wrapper shared by SessionStart, PostCompact, Eval-Gate, and Phase 2 memory.
+ * Accounts for banner, header, prioritized whole-item/truncatable sections, prior-session boundary markers,
+ * and optional footer within a strict hard character cap (default 8,000 chars).
+ */
+function fitFinalContextOutput({
+  banner = '',
+  header = '',
+  sections = [],
+  priorSession = '',
+  footer = '',
+  maxChars = DEFAULT_SESSION_MAX_CHARS,
+} = {}) {
+  const parsedMax = Number(maxChars);
+  const limit = Number.isFinite(parsedMax) && parsedMax >= 0
+    ? Math.floor(parsedMax)
+    : DEFAULT_SESSION_MAX_CHARS;
 
-  const full = blocks.join('\n\n');
-  if (full.length <= maxChars) {
-    return { text: full, truncated: false };
+  const bannerText = String(banner || '').trim();
+  const headerText = String(header || '').trim();
+  const footerText = String(footer || '').trim();
+  const rawPrior = String(priorSession || '').trim();
+  const normalizedSections = Array.isArray(sections)
+    ? sections
+        .map((sec, idx) => ({
+          id: String(sec?.id || `section-${idx}`),
+          heading: String(sec?.heading || '').trim(),
+          priority: Number.isFinite(sec?.priority) ? sec.priority : 50,
+          renderOrder: Number.isFinite(sec?.renderOrder) ? sec.renderOrder : idx,
+          items: Array.isArray(sec?.items)
+            ? sec.items.map((item) => String(item || '').trim()).filter(Boolean)
+            : null,
+          itemSeparator: typeof sec?.itemSeparator === 'string' ? sec.itemSeparator : '\n',
+          content: typeof sec?.content === 'string' ? sec.content.trim() : '',
+          allowTruncate: Boolean(sec?.allowTruncate),
+          _idx: idx,
+        }))
+        .filter((sec) => (sec.items && sec.items.length > 0) || Boolean(sec.content))
+    : [];
+
+  const hasAnyInput = Boolean(
+    bannerText || headerText || footerText || rawPrior || normalizedSections.length > 0
+  );
+  if (limit === 0) {
+    return { text: '', truncated: hasAnyInput, charCount: 0, maxChars: 0, includedSections: [] };
   }
 
-  // Try shrinking the lowest-priority prior-session summary first while preserving Stale-Replay Guard.
-  const baseBlocks = blocks.slice(0, wrappedSession ? -1 : blocks.length);
-  const baseText = baseBlocks.join('\n\n');
-  if (wrappedSession) {
-    const prefix = baseText ? `${baseText}\n\n## Prior Session Snapshot\n` : '';
-    const wrapperOverhead = prefix.length + STALE_REPLAY_HEADER.length + PRIOR_BEGIN.length + PRIOR_END.length + 24;
-    const roomForSummary = maxChars - wrapperOverhead;
-    if (roomForSummary >= 20) {
-      const trimmedSummary = `${rawLastSession.trim().slice(0, roomForSummary)}\n...[truncated]`;
-      const candidate = `${prefix}${wrapPriorSession(trimmedSummary)}`;
-      if (candidate.length <= maxChars) {
-        return { text: candidate, truncated: true };
-      }
+  let usedChars = 0;
+  let blockCount = 0;
+  let truncated = false;
+
+  let selectedBanner = '';
+  let selectedHeader = '';
+  let selectedFooter = '';
+
+  const sepCost = () => (blockCount > 0 ? 2 : 0);
+
+  // 1. Reserve fixed envelope (banner > footer > header)
+  if (bannerText) {
+    if (bannerText.length <= limit) {
+      selectedBanner = bannerText;
+    } else {
+      selectedBanner = truncateToFit(bannerText, limit);
+      truncated = true;
+    }
+    if (selectedBanner) {
+      usedChars += selectedBanner.length;
+      blockCount += 1;
     }
   }
 
-  const marker = '\n...[truncated]';
-  if (maxChars <= marker.length) {
-    return { text: full.slice(0, Math.max(0, maxChars)), truncated: true };
+  if (footerText) {
+    const sep = sepCost();
+    const avail = limit - usedChars - sep;
+    if (footerText.length <= avail) {
+      selectedFooter = footerText;
+      usedChars += sep + selectedFooter.length;
+      blockCount += 1;
+    } else {
+      truncated = true;
+    }
   }
-  return { text: `${full.slice(0, maxChars - marker.length)}${marker}`, truncated: true };
+
+  if (headerText) {
+    const sep = sepCost();
+    const avail = limit - usedChars - sep;
+    if (headerText.length <= avail) {
+      selectedHeader = headerText;
+      usedChars += sep + selectedHeader.length;
+      blockCount += 1;
+    } else if (avail >= 24) {
+      selectedHeader = truncateToFit(headerText, avail);
+      usedChars += sep + selectedHeader.length;
+      blockCount += 1;
+      truncated = true;
+    } else {
+      truncated = true;
+    }
+  }
+
+  // 2. Allocate remaining budget across sections in descending priority order
+  const byPriority = [...normalizedSections].sort((a, b) => {
+    if (b.priority !== a.priority) return b.priority - a.priority;
+    return a._idx - b._idx;
+  });
+
+  const selectedSections = [];
+  for (const sec of byPriority) {
+    const sep = sepCost();
+    const avail = limit - usedChars - sep;
+    if (avail <= 0) {
+      truncated = true;
+      continue;
+    }
+
+    const prefix = sec.heading ? `${sec.heading}\n` : '';
+    if (sec.items && sec.items.length > 0) {
+      const chosen = [];
+      let currentLen = prefix.length;
+      for (const item of sec.items) {
+        const addSep = chosen.length > 0 ? sec.itemSeparator.length : 0;
+        if (currentLen + addSep + item.length <= avail) {
+          chosen.push(item);
+          currentLen += addSep + item.length;
+        } else {
+          truncated = true;
+        }
+      }
+      if (chosen.length > 0) {
+        const blockText = `${prefix}${chosen.join(sec.itemSeparator)}`;
+        selectedSections.push({ id: sec.id, renderOrder: sec.renderOrder, _idx: sec._idx, text: blockText });
+        usedChars += sep + blockText.length;
+        blockCount += 1;
+      } else if (sec.allowTruncate) {
+        const room = avail - prefix.length - TRUNCATION_MARKER.length;
+        if (room >= 20) {
+          const trimmed = `${safeSlice(sec.items[0], room).trimEnd()}${TRUNCATION_MARKER}`;
+          const blockText = `${prefix}${trimmed}`;
+          selectedSections.push({ id: sec.id, renderOrder: sec.renderOrder, _idx: sec._idx, text: blockText });
+          usedChars += sep + blockText.length;
+          blockCount += 1;
+        }
+        truncated = true;
+      } else {
+        truncated = true;
+      }
+      continue;
+    }
+
+    const fullBlock = `${prefix}${sec.content}`;
+    if (fullBlock.length <= avail) {
+      selectedSections.push({ id: sec.id, renderOrder: sec.renderOrder, _idx: sec._idx, text: fullBlock });
+      usedChars += sep + fullBlock.length;
+      blockCount += 1;
+    } else if (sec.allowTruncate) {
+      const room = avail - prefix.length - TRUNCATION_MARKER.length;
+      if (room >= 20) {
+        const trimmed = `${safeSlice(sec.content, room).trimEnd()}${TRUNCATION_MARKER}`;
+        const blockText = `${prefix}${trimmed}`;
+        selectedSections.push({ id: sec.id, renderOrder: sec.renderOrder, _idx: sec._idx, text: blockText });
+        usedChars += sep + blockText.length;
+        blockCount += 1;
+      }
+      truncated = true;
+    } else {
+      truncated = true;
+    }
+  }
+
+  // 3. Lowest priority: prior session snapshot with guaranteed intact BEGIN/END boundary markers
+  let selectedPriorBlock = '';
+  if (rawPrior) {
+    const sep = sepCost();
+    const avail = limit - usedChars - sep;
+    const fullPriorBlock = `${PRIOR_SESSION_HEADING}\n${wrapPriorSession(rawPrior)}`;
+    if (fullPriorBlock.length <= avail) {
+      selectedPriorBlock = fullPriorBlock;
+      usedChars += sep + selectedPriorBlock.length;
+      blockCount += 1;
+    } else {
+      const fixedOverhead =
+        PRIOR_SESSION_HEADING.length + 1 +
+        STALE_REPLAY_HEADER.length + 1 +
+        PRIOR_BEGIN.length + 1 +
+        TRUNCATION_MARKER.length + 1 +
+        PRIOR_END.length;
+      const roomForSummary = avail - fixedOverhead;
+      if (roomForSummary >= 20) {
+        const trimmedSummary = safeSlice(rawPrior, roomForSummary).trimEnd();
+        const candidate = `${PRIOR_SESSION_HEADING}\n${wrapPriorSession(`${trimmedSummary}${TRUNCATION_MARKER}`)}`;
+        if (candidate.length <= avail) {
+          selectedPriorBlock = candidate;
+          usedChars += sep + selectedPriorBlock.length;
+          blockCount += 1;
+        }
+      }
+      truncated = true;
+    }
+  }
+
+  // 4. Assemble in display order
+  selectedSections.sort((a, b) => {
+    if (a.renderOrder !== b.renderOrder) return a.renderOrder - b.renderOrder;
+    return a._idx - b._idx;
+  });
+
+  const orderedBlocks = [];
+  const includedSections = [];
+  if (selectedBanner) {
+    orderedBlocks.push(selectedBanner);
+    includedSections.push('banner');
+  }
+  if (selectedHeader) {
+    orderedBlocks.push(selectedHeader);
+    includedSections.push('header');
+  }
+  for (const sec of selectedSections) {
+    orderedBlocks.push(sec.text);
+    includedSections.push(sec.id);
+  }
+  if (selectedPriorBlock) {
+    orderedBlocks.push(selectedPriorBlock);
+    includedSections.push('priorSession');
+  }
+  if (selectedFooter) {
+    orderedBlocks.push(selectedFooter);
+    includedSections.push('footer');
+  }
+
+  const text = orderedBlocks.join('\n\n');
+  return {
+    text,
+    truncated,
+    charCount: text.length,
+    maxChars: limit,
+    includedSections,
+  };
 }
 
 function isFreshVaultHandoff(item, nowMs = Date.now()) {
@@ -493,31 +721,69 @@ function isFreshVaultHandoff(item, nowMs = Date.now()) {
   return nowMs - tsMs <= MAX_VAULT_HANDOFF_AGE_MS;
 }
 
-function collectHandoffsText(projectRoot, cwd, targetHost, env) {
-  const docsHandoff = readLatestDocsHandoff(projectRoot);
+function extractDocsHandoffMeta(sectionText) {
+  const raw = String(sectionText || '');
+  const idMatch = raw.match(/<!--\s*handoff-id:\s*([a-zA-Z0-9._-]+)\s*-->/);
+  const ackMatch = raw.match(/<!--\s*handoff-status:\s*acknowledged\b/i);
+  return {
+    id: idMatch ? idMatch[1] : '',
+    acknowledged: Boolean(ackMatch),
+  };
+}
+
+function collectHandoffs(projectRoot, cwd, targetHost, env) {
   const nowMs = Date.now();
+  // Filter by status: 'pending' BEFORE capping limit so acknowledged handoffs never crowd out pending ones
   const vaultHandoffs = vaultSearch('', {
     cwd,
     scope: 'all',
     targetHost,
     kind: 'handoff',
-    limit: 10,
+    status: 'pending',
+    limit: 50,
     env,
-  }).filter((item) => isFreshVaultHandoff(item, nowMs));
+  })
+    .filter((item) => isFreshVaultHandoff(item, nowMs))
+    .slice(0, 10);
 
-  const parts = [];
-  if (docsHandoff) parts.push(docsHandoff);
-  for (const vh of vaultHandoffs) {
-    parts.push(`### [Vault Handoff] ${vh.title} (${vh.sourceHost} -> ${vh.targetHosts.join(',')})\n${vh.body}`);
+  const pendingVaultIds = new Set(vaultHandoffs.map((vh) => vh.id));
+  const items = [];
+
+  const docsHandoff = readLatestDocsHandoff(projectRoot);
+  if (docsHandoff) {
+    const meta = extractDocsHandoffMeta(docsHandoff);
+    let includeDocsHandoff = !meta.acknowledged;
+    if (includeDocsHandoff && meta.id) {
+      if (pendingVaultIds.has(meta.id)) {
+        // Already present in vault pending list — avoid duplicate rendering
+        includeDocsHandoff = false;
+      } else {
+        const linked = vaultRead(meta.id, { cwd, env });
+        if (linked && linked.kind === 'handoff') {
+          // Vault is authoritative for shared ID: skip if acknowledged, stale, or targeted at another host
+          includeDocsHandoff = false;
+        }
+      }
+    }
+    if (includeDocsHandoff) {
+      items.push(docsHandoff);
+    }
   }
-  return parts.join('\n\n');
+
+  for (const vh of vaultHandoffs) {
+    items.push(`### [Vault Handoff] ${vh.title} (${vh.sourceHost} -> ${vh.targetHosts.join(',')})\n${vh.body}`);
+  }
+  return { items, text: items.join('\n\n') };
 }
 
 function loadSessionStartBundle({
   cwd = process.cwd(),
   targetHost = 'claude',
   sessionId = '',
-  maxChars = 8000,
+  maxChars,
+  banner = '',
+  footer = '',
+  extraSections = [],
   env = process.env,
 } = {}) {
   const e = env || process.env;
@@ -534,15 +800,24 @@ function loadSessionStartBundle({
   }
 
   const envMax = Number(e.HARNESS_SESSION_START_MAX_CHARS);
-  const effectiveMaxChars = Number.isFinite(envMax) && envMax > 0 ? envMax : maxChars;
+  const hasEnvMax = Number.isFinite(envMax) && envMax > 0;
+  const hasExplicitMax = Number.isFinite(Number(maxChars)) && Number(maxChars) > 0;
+  let effectiveMaxChars = DEFAULT_SESSION_MAX_CHARS;
+  if (hasEnvMax && hasExplicitMax) {
+    effectiveMaxChars = Math.min(envMax, Number(maxChars));
+  } else if (hasEnvMax) {
+    effectiveMaxChars = envMax;
+  } else if (hasExplicitMax) {
+    effectiveMaxChars = Number(maxChars);
+  }
 
   const statusPath = path.join(identity.projectRoot, 'docs', 'STATUS.md');
   const statusDoc = fs.existsSync(statusPath) ? fs.readFileSync(statusPath, 'utf8').trim() : '';
-  const handoffs = collectHandoffsText(identity.projectRoot, cwd, targetHost, e);
+  const { items: handoffItems, text: handoffs } = collectHandoffs(identity.projectRoot, cwd, targetHost, e);
   const instincts = selectBundleInstincts(cwd, stack, e);
-  const instinctsText = instincts
-    .map((inst) => `- [${inst.scope}:${inst.confidence}] **${inst.title}**: ${inst.action}`)
-    .join('\n');
+  const instinctItems = instincts.map(
+    (inst) => `- [${inst.scope}:${inst.confidence}] **${inst.title}**: ${inst.action}`
+  );
 
   const latestSessionPath = path.join(resolveDataDir(e), 'sessions', identity.projectHash, 'latest-session.md');
   let rawLastSession = fs.existsSync(latestSessionPath) ? fs.readFileSync(latestSessionPath, 'utf8').trim() : '';
@@ -556,20 +831,81 @@ function loadSessionStartBundle({
   }
   const lastSession = wrapPriorSession(rawLastSession);
 
-  if (!statusDoc && !handoffs && !lastSession && instincts.length === 0) {
+  const hasExtras = Array.isArray(extraSections) && extraSections.length > 0;
+  const hasBanner = Boolean(String(banner || '').trim());
+  const hasFooter = Boolean(String(footer || '').trim());
+  if (!statusDoc && !handoffs && !lastSession && instincts.length === 0 && !hasExtras && !hasBanner && !hasFooter) {
     return { text: '', sections: { statusDoc, handoffs, lastSession, instincts, projectMeta }, truncated: false };
   }
 
-  const header = `[Harness Session Context | project=${identity.projectName} (${identity.projectHash}) | host=${targetHost}]`;
-  const { text, truncated } = fitBundleWithinBudget(
-    { header, statusDoc, handoffs, instinctsText, rawLastSession },
-    effectiveMaxChars
-  );
-  return { text, sections: { statusDoc, handoffs, lastSession, instincts, projectMeta }, truncated };
+  const hasBodyContent = Boolean(statusDoc || handoffs || lastSession || instincts.length > 0 || hasExtras);
+  const header = hasBodyContent
+    ? `[Harness Session Context | project=${identity.projectName} (${identity.projectHash}) | host=${targetHost}]`
+    : '';
+
+  const sections = [];
+  if (handoffItems.length > 0) {
+    sections.push({
+      id: 'handoffs',
+      heading: '## Pending Handoffs',
+      priority: 100,
+      renderOrder: 20,
+      items: handoffItems,
+      itemSeparator: '\n\n',
+      allowTruncate: true,
+    });
+  }
+  if (instinctItems.length > 0) {
+    sections.push({
+      id: 'instincts',
+      heading: '## Active Instincts',
+      priority: 90,
+      renderOrder: 30,
+      items: instinctItems,
+      itemSeparator: '\n',
+      allowTruncate: false,
+    });
+  }
+  if (statusDoc) {
+    sections.push({
+      id: 'statusDoc',
+      heading: '## Project Status (docs/STATUS.md)',
+      priority: 50,
+      renderOrder: 10,
+      content: statusDoc,
+      allowTruncate: true,
+    });
+  }
+  if (hasExtras) {
+    for (const extra of extraSections) {
+      if (extra && typeof extra === 'object') {
+        sections.push(extra);
+      }
+    }
+  }
+
+  const fitted = fitFinalContextOutput({
+    banner,
+    header,
+    sections,
+    priorSession: rawLastSession,
+    footer,
+    maxChars: effectiveMaxChars,
+  });
+
+  return {
+    text: fitted.text,
+    sections: { statusDoc, handoffs, lastSession, instincts, projectMeta },
+    truncated: fitted.truncated,
+    charCount: fitted.charCount,
+    maxChars: fitted.maxChars,
+  };
 }
 
 module.exports = {
+  DEFAULT_SESSION_MAX_CHARS,
   readTranscriptUsage,
   saveSessionSnapshot,
   loadSessionStartBundle,
+  fitFinalContextOutput,
 };

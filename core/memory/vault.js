@@ -143,7 +143,7 @@ function scoreEntryQuery(entry, queryLower) {
 
 function vaultSearch(
   query = '',
-  { cwd = process.cwd(), scope = 'all', targetHost = '', kind = '', limit = 20, env = process.env } = {}
+  { cwd = process.cwd(), scope = 'all', targetHost = '', kind = '', status = '', limit = 20, env = process.env } = {}
 ) {
   const identity = resolveProjectIdentity(cwd);
   let pool = [];
@@ -155,9 +155,11 @@ function vaultSearch(
   }
 
   const queryLower = String(query || '').trim().toLowerCase();
+  const statusFilter = typeof status === 'string' ? status.trim() : '';
   const scored = [];
   for (const entry of pool) {
     if (kind && entry.kind !== kind) continue;
+    if (statusFilter && entry.status !== statusFilter) continue;
     if (!matchesTargetHost(entry, targetHost)) continue;
     const score = scoreEntryQuery(entry, queryLower);
     if (score <= 0) continue;
@@ -195,10 +197,40 @@ function vaultRead(id, { cwd = process.cwd(), env = process.env } = {}) {
   return null;
 }
 
-function formatDocsHandoffBlock({ fromHost, toHost, title, body }) {
+function formatDocsHandoffBlock({ id = '', fromHost, toHost, title, body }) {
   const now = new Date();
   const stamp = `${now.toISOString().slice(0, 10)} ${now.toISOString().slice(11, 16)}`;
-  return `## ${stamp} — ${fromHost || 'unknown'} -> ${toHost || 'all'}: ${title}\n\n${body.trim()}\n`;
+  const idComment = id ? `\n<!-- handoff-id: ${id} -->` : '';
+  return `## ${stamp} — ${fromHost || 'unknown'} -> ${toHost || 'all'}: ${title}${idComment}\n\n${body.trim()}\n`;
+}
+
+function markDocsHandoffsAcknowledged(projectRoot, updatedIds, nowIso) {
+  if (!Array.isArray(updatedIds) || updatedIds.length === 0) return false;
+  const handoffPath = path.join(projectRoot, 'docs', 'HANDOFF.md');
+  if (!fs.existsSync(handoffPath)) return false;
+
+  const raw = fs.readFileSync(handoffPath, 'utf8');
+  const idSet = new Set(updatedIds);
+  const parts = raw.split(/(?=^##\s+)/m);
+  let changed = false;
+
+  const updatedParts = parts.map((part) => {
+    const idMatch = part.match(/<!--\s*handoff-id:\s*([a-zA-Z0-9._-]+)\s*-->/);
+    if (!idMatch || !idSet.has(idMatch[1])) {
+      return part;
+    }
+    if (/<!--\s*handoff-status:\s*acknowledged\b/i.test(part)) {
+      return part;
+    }
+    changed = true;
+    const ackComment = `<!-- handoff-status: acknowledged; acknowledged-at: ${nowIso} -->`;
+    return part.replace(idMatch[0], `${idMatch[0]}\n${ackComment}`);
+  });
+
+  if (changed) {
+    atomicWriteFile(handoffPath, updatedParts.join(''));
+  }
+  return changed;
 }
 
 function vaultHandoff(
@@ -225,7 +257,7 @@ function vaultHandoff(
     const docsDir = path.join(identity.projectRoot, 'docs');
     ensureDir(docsDir);
     docsHandoffPath = path.join(docsDir, 'HANDOFF.md');
-    const block = formatDocsHandoffBlock({ fromHost, toHost, title, body });
+    const block = formatDocsHandoffBlock({ id: saved.id, fromHost, toHost, title, body });
     const existing = fs.existsSync(docsHandoffPath) ? fs.readFileSync(docsHandoffPath, 'utf8') : '# HANDOFF\n';
     const separator = existing.endsWith('\n\n') ? '' : (existing.endsWith('\n') ? '\n' : '\n\n');
     atomicWriteFile(docsHandoffPath, `${existing}${separator}${block}`);
@@ -279,12 +311,14 @@ function vaultAckHandoff(idOrAll, { cwd = process.cwd(), env = process.env } = {
       acknowledgeHandoffEntry(entry, nowIso);
       updatedIds.push(entry.id);
     }
+    markDocsHandoffsAcknowledged(identity.projectRoot, updatedIds, nowIso);
     return { ok: true, updatedCount: updatedIds.length, updatedIds };
   }
 
   const exactPending = pending.find((entry) => entry.id === target);
   if (exactPending) {
     acknowledgeHandoffEntry(exactPending, nowIso);
+    markDocsHandoffsAcknowledged(identity.projectRoot, [exactPending.id], nowIso);
     return { ok: true, updatedCount: 1, updatedIds: [exactPending.id] };
   }
 
@@ -318,6 +352,7 @@ function vaultAckHandoff(idOrAll, { cwd = process.cwd(), env = process.env } = {
   if (prefixMatches.length === 1) {
     const matched = prefixMatches[0];
     acknowledgeHandoffEntry(matched, nowIso);
+    markDocsHandoffsAcknowledged(identity.projectRoot, [matched.id], nowIso);
     return { ok: true, updatedCount: 1, updatedIds: [matched.id] };
   }
 

@@ -1518,3 +1518,74 @@ test('ReplyStatus surfacing for watermarks/auto-save & H22 CLI-only desktop noti
   assert.equal(sentBareCodex, true);
   assert.equal(sentCount, 1);
 });
+
+test('Ticket #15: SessionStart and PostCompact enforce unified final output budget including banner, markers, and explicit env cap', (t) => {
+  const dataDir = makeTempDir('harness-budget-data-');
+  const projectDir = makeTempDir('harness-budget-proj-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  const memory = require('../core/memory');
+  const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
+
+  fs.mkdirSync(path.join(projectDir, 'docs'), { recursive: true });
+  fs.writeFileSync(
+    path.join(projectDir, 'docs', 'STATUS.md'),
+    `# STATUS\n${'中文项目状态与背景说明-LongStatusBlock-'.repeat(300)}\n`,
+    'utf8'
+  );
+  memory.upsertInstinct(
+    {
+      id: 'budget-instinct',
+      title: 'Keep migrations reversible',
+      scope: 'project',
+      confidence: 0.9,
+      action: 'Always write down migration alongside up migration',
+    },
+    { cwd: projectDir, env }
+  );
+  memory.vaultHandoff(
+    {
+      fromHost: 'codex',
+      toHost: 'claude',
+      title: 'Finish budget test',
+      body: 'Verify PostCompact obeys HARNESS_SESSION_START_MAX_CHARS',
+    },
+    { cwd: projectDir, env }
+  );
+  memory.saveSessionSnapshot({ cwd: projectDir, sessionId: 'old-sess', env });
+
+  // 1. Default 8,000-char cap on PostCompact (with banner) and SessionStart
+  const startRes = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 'new-sess', cwd: projectDir },
+    { env }
+  );
+  assert.ok(startRes.additionalContext.length <= 8000, `SessionStart exceeded 8000: ${startRes.additionalContext.length}`);
+  assert.ok(startRes.additionalContext.includes('Keep migrations reversible'));
+  assert.ok(startRes.additionalContext.includes('Finish budget test'));
+
+  const postCompactRes = dispatchEvent(
+    { host: 'codex', eventName: 'PostCompact', sessionId: 'new-sess', cwd: projectDir },
+    { env }
+  );
+  assert.ok(postCompactRes.additionalContext.length <= 8000, `PostCompact exceeded 8000: ${postCompactRes.additionalContext.length}`);
+  assert.match(postCompactRes.additionalContext, /\[Harness Post-Compaction Recovery\]/);
+  assert.ok(postCompactRes.additionalContext.includes('Keep migrations reversible'));
+
+  // 2. Tight explicit cap via HARNESS_SESSION_START_MAX_CHARS=700 on PostCompact MUST include banner and still be <= 700
+  const tightEnv = { ...env, HARNESS_SESSION_START_MAX_CHARS: '700' };
+  const tightCompact = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', source: 'compact', sessionId: 'tight-sess', cwd: projectDir },
+    { env: tightEnv }
+  );
+  assert.ok(
+    tightCompact.additionalContext.length <= 700,
+    `Expected tight PostCompact <= 700 chars including banner, got ${tightCompact.additionalContext.length}`
+  );
+  assert.match(tightCompact.additionalContext, /\[Harness Post-Compaction Recovery\]/);
+  if (tightCompact.additionalContext.includes('--- BEGIN PRIOR-SESSION SUMMARY ---')) {
+    assert.ok(tightCompact.additionalContext.includes('--- END PRIOR-SESSION SUMMARY ---'));
+  }
+});

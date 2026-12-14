@@ -8,9 +8,11 @@ const {
 } = require('./paths');
 const { findPotentialSecrets, redactPotentialSecrets } = require('./secrets');
 const {
+  DEFAULT_SESSION_MAX_CHARS,
   loadSessionStartBundle,
   saveSessionSnapshot,
   readTranscriptUsage,
+  fitFinalContextOutput,
 } = require('./sessions');
 const {
   recordObservation,
@@ -36,9 +38,11 @@ module.exports = {
   detectProjectStack,
   findPotentialSecrets,
   redactPotentialSecrets,
+  DEFAULT_SESSION_MAX_CHARS,
   loadSessionStartBundle,
   saveSessionSnapshot,
   readTranscriptUsage,
+  fitFinalContextOutput,
   recordObservation,
   evaluateSessionObservations,
   listInstincts,
