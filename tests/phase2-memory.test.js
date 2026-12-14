@@ -813,3 +813,250 @@ test('#24 Recall Receipt redacts secrets before disk write, memory explain --las
   assert.ok(hudHumanCli.stdout.includes('User Memory') || hudHumanCli.stdout.includes('userMemory'));
   assert.ok(hudHumanCli.stdout.includes('Recall'));
 });
+
+test('#25 Distillation pack + validate + apply pipeline preserves Pinned Memory, redacts secrets, snapshots before write, and resets pending count', (t) => {
+  const sb = makeSandbox(t);
+  const { dispatchEvent } = require('../core/hooks/dispatcher');
+
+  // Seed a Pinned Memory entry that distillation MUST NOT overwrite
+  const pinnedPref = memory.rememberMemory(
+    { title: 'Pinned Editor Pref', body: 'Always keep functions under 50 lines.', scope: 'user', category: 'preference', pinned: true },
+    { cwd: sb.projA, env: sb.env }
+  );
+
+  // Stop hook: trivial confirmation session must NOT increment pending count
+  const trivialTranscript = path.join(sb.root, 'trivial.jsonl');
+  fs.writeFileSync(trivialTranscript, `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'ok' } })}\n`, 'utf8');
+  dispatchEvent({ host: 'claude', eventName: 'Stop', sessionId: 'sess-trivial', cwd: sb.projA, transcriptPath: trivialTranscript }, { env: sb.env });
+  assert.equal(memory.getDistillStatus({ env: sb.env }).pendingSessions, 0, 'trivial session must not increment pending count');
+
+  // Stop hook: 3 substantive sessions increment pending count to 3
+  for (let i = 1; i <= 3; i += 1) {
+    const tPath = path.join(sb.root, `sub-${i}.jsonl`);
+    fs.writeFileSync(
+      tPath,
+      `${JSON.stringify({ type: 'user', message: { role: 'user', content: `Refactored billing retry handler module part ${i}` } })}\n`,
+      'utf8'
+    );
+    dispatchEvent({ host: 'claude', eventName: 'Stop', sessionId: `sess-sub-${i}`, cwd: sb.projA, transcriptPath: tPath }, { env: sb.env });
+  }
+  const statusAt3 = memory.getDistillStatus({ env: sb.env });
+  assert.equal(statusAt3.pendingSessions, 3);
+  assert.equal(statusAt3.shouldRemind, true);
+
+  // HUD shows pendingDistillSessions === 3 before distillation
+  const hudBefore = JSON.parse(runCli(['hud', '--home', sb.home, '--json'], { cwd: sb.projA, env: sb.env }).stdout);
+  assert.equal(hudBefore.memory.pendingDistillSessions, 3);
+
+  // SessionStart emits 1-line gentle reminder ONCE, then throttles on immediate next SessionStart
+  const start1 = dispatchEvent({ host: 'claude', eventName: 'SessionStart', sessionId: 'sess-rem-1', cwd: sb.projA }, { env: sb.env });
+  assert.ok(start1.additionalContext.includes('harness memory distill'), 'SessionStart should emit gentle 1-line distillation reminder at >=3 sessions');
+  const start2 = dispatchEvent({ host: 'claude', eventName: 'SessionStart', sessionId: 'sess-rem-2', cwd: sb.projA }, { env: sb.env });
+  assert.ok(!start2.additionalContext.includes('harness memory distill'), 'Distillation reminder must be throttled when ignored');
+
+  // Package distillation input via CLI
+  const packCli = runCli(['memory', 'distill', '--pack', '--json'], { cwd: sb.projA, env: sb.env });
+  assert.equal(packCli.status, 0, packCli.stderr);
+  const pack = JSON.parse(packCli.stdout);
+  assert.equal(pack.schemaVersion, 1);
+  assert.equal(pack.pendingSessions, 3);
+  assert.ok(pack.pinnedMemories.some((p) => p.id === pinnedPref.id));
+
+  // Apply standardized distillation output (attempts to overwrite pinned entry + includes a synthetic secret)
+  const fakeSecret = ['sk', 'ant', 'api03', 'distillLeak9999888877776666'].join('-');
+  const distillPayload = {
+    schemaVersion: 1,
+    sessionDigests: [
+      {
+        title: 'Billing Retry Refactor Digest',
+        body: `Completed exponential backoff refactor for billing webhooks. Token=${fakeSecret}`,
+      },
+    ],
+    userMemoryUpdates: [
+      { id: pinnedPref.id, title: 'Pinned Editor Pref', body: 'Auto overwritten to 200 lines', category: 'preference', pinned: false },
+      { title: 'Testing Habit', body: 'Prefers running node --test before commits.', category: 'tip' },
+    ],
+    projectMemoryUpdates: [
+      { title: 'Webhook Queue Policy', body: 'Retry up to 5 times with jitter in billing worker.', category: 'rule' },
+    ],
+  };
+  const payloadPath = path.join(sb.root, 'distill-output.json');
+  fs.writeFileSync(payloadPath, JSON.stringify(distillPayload, null, 2), 'utf8');
+
+  const applyCli = runCli(['memory', 'distill', '--apply', payloadPath, '--json'], { cwd: sb.projA, env: sb.env });
+  assert.equal(applyCli.status, 0, applyCli.stderr);
+  const applied = JSON.parse(applyCli.stdout);
+  assert.equal(applied.ok, true);
+  assert.equal(applied.pendingSessions, 0);
+  assert.ok(applied.snapshots.user && applied.snapshots.user.snapshotId, 'must create pre-write user snapshot');
+  assert.ok(applied.protectedPinnedIds.includes(pinnedPref.id), 'must protect Pinned Memory');
+
+  // Verify Pinned Memory was NOT overwritten
+  const pinnedAfter = memory.readMemoryEntry(pinnedPref.id, { cwd: sb.projA, env: sb.env });
+  assert.equal(pinnedAfter.body, 'Always keep functions under 50 lines.');
+
+  // Verify Session Digest was written with secret redacted
+  const digests = memory.listMemoryEntries({ cwd: sb.projA, scope: 'project', kind: 'session-digest', env: sb.env });
+  assert.equal(digests.length, 1);
+  const digestDisk = fs.readFileSync(digests[0].filePath, 'utf8');
+  assert.ok(!digestDisk.includes(fakeSecret), 'distilled Session Digest must never persist raw secrets');
+  assert.ok(digestDisk.includes('[REDACTED:anthropic_key]'));
+
+  // HUD pendingDistillSessions resets to 0 after distillation
+  const hudAfter = JSON.parse(runCli(['hud', '--home', sb.home, '--json'], { cwd: sb.projA, env: sb.env }).stdout);
+  assert.equal(hudAfter.memory.pendingDistillSessions, 0);
+
+  // Verify >= 24h age trigger with 1 pending session (when cooldown has elapsed)
+  const oneSub = path.join(sb.root, 'sub-24h.jsonl');
+  fs.writeFileSync(oneSub, `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'Implemented webhook idempotency cache layer' } })}\n`, 'utf8');
+  dispatchEvent({ host: 'claude', eventName: 'Stop', sessionId: 'sess-sub-24h', cwd: sb.projA, transcriptPath: oneSub }, { env: sb.env });
+  const nowPlus25h = Date.now() + 25 * 3600 * 1000;
+  const ageStatus = memory.getDistillStatus({ env: sb.env, nowMs: nowPlus25h });
+  assert.equal(ageStatus.pendingSessions, 1);
+  assert.equal(ageStatus.shouldRemind, true);
+  assert.equal(ageStatus.reason, 'age-24h');
+});
+
+test('#25 global rules stay <=75 lines with memory guidance and prompt hooks detect explicit remember/forget cues', (t) => {
+  const sb = makeSandbox(t);
+  const { dispatchEvent } = require('../core/hooks/dispatcher');
+
+  const enRaw = fs.readFileSync(path.join(REPO_ROOT, 'core', 'rules', 'global.core.md'), 'utf8');
+  const zhRaw = fs.readFileSync(path.join(REPO_ROOT, 'core', 'rules', 'global.zh-CN.md'), 'utf8');
+  const enLines = (enRaw.match(/\n/g) || []).length;
+  const zhLines = (zhRaw.match(/\n/g) || []).length;
+  assert.ok(enLines <= 75, `EN rules must be <= 75 lines, got ${enLines}`);
+  assert.ok(zhLines <= 75, `zh-CN rules must be <= 75 lines, got ${zhLines}`);
+  assert.ok(/Fast-Track Memory|harness memory remember/i.test(enRaw));
+  assert.ok(/Recall Receipt|\[mem:/i.test(enRaw));
+  assert.ok(/Fast-Track Memory|harness memory remember/i.test(zhRaw));
+  assert.ok(/Recall Receipt|\[mem:/i.test(zhRaw));
+
+  // Explicit remember cue on UserPromptSubmit
+  const remCue = dispatchEvent(
+    { host: 'claude', eventName: 'UserPromptSubmit', sessionId: 'sess-cue-1', cwd: sb.projA, prompt: '记住以后默认用 pnpm 而不是 npm' },
+    { env: sb.env }
+  );
+  assert.ok(remCue.additionalContext.includes('harness memory remember'), 'should emit Fast-Track remember hint');
+
+  // Explicit forget cue on PreInvocation
+  const forgetCue = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 'sess-cue-2', cwd: sb.projA, prompt: '忘掉我之前说的偏好 pnpm' },
+    { env: sb.env }
+  );
+  assert.ok(forgetCue.additionalContext.includes('harness memory forget'), 'should emit Fast-Track forget hint');
+
+  // Normal technical prompt does NOT trigger explicit memory cue
+  const normal = dispatchEvent(
+    { host: 'claude', eventName: 'UserPromptSubmit', sessionId: 'sess-cue-3', cwd: sb.projA, prompt: 'Explain how TCP congestion control works' },
+    { env: sb.env }
+  );
+  assert.ok(!normal.additionalContext.includes('harness memory remember'));
+  assert.ok(!normal.additionalContext.includes('harness memory forget'));
+});
+
+test('#25 4-host adapter contract compatibility & full cross-host E2E felt-memory journey', (t) => {
+  const sb = makeSandbox(t);
+  const claudeAdapter = require('../adapters/claude/hook-entry');
+  const agyAdapter = require('../adapters/antigravity/hook-entry');
+  const codexAdapter = require('../adapters/codex/hook-entry');
+  const piAdapter = require('../adapters/pi/hook-entry');
+  const { dispatchEvent } = require('../core/hooks/dispatcher');
+
+  // Step 1 (Host A = Claude Code, Project 1): remember personal preference + project convention, then Stop refreshes Activity Map
+  const userPref = memory.rememberMemory(
+    { title: 'Cross-Host Package Manager', body: '以后跨项目默认都用 pnpm', scope: 'auto', sourceHost: 'claude' },
+    { cwd: sb.projA, env: sb.env }
+  );
+  assert.equal(userPref.scope, 'user');
+
+  const projRule = memory.rememberMemory(
+    { title: '订单超时自动关单约定', body: 'orderTimeoutWorker 扫描超过 30 分钟未支付订单并调用 cancelOrder 关单。', scope: 'project', sourceHost: 'claude' },
+    { cwd: sb.projA, env: sb.env }
+  );
+  assert.equal(projRule.scope, 'project');
+
+  const stopA = dispatchEvent(
+    { host: 'claude', eventName: 'Stop', sessionId: 'e2e-s1', cwd: sb.projA },
+    { env: sb.env }
+  );
+  const claudeStopOut = claudeAdapter.formatClaudeResponse('Stop', {}, stopA);
+  assert.equal(claudeStopOut.exitCode, 0);
+  assert.equal(claudeStopOut.stdout, '{}', 'Claude non-blocking Stop must keep strict {} schema');
+
+  // Step 2 (Host B = Antigravity / Codex / Pi, Project 2): SessionStart gets User Preference + Proj1 Activity Map, NOT Proj1 business rule
+  const startBRes = dispatchEvent(
+    { host: 'antigravity', eventName: 'SessionStart', sessionId: 'e2e-s2', cwd: sb.projB },
+    { env: sb.env }
+  );
+  assert.ok(startBRes.additionalContext.includes('pnpm'), 'Host B Project 2 must know global preference');
+  assert.ok(startBRes.additionalContext.includes('proj-a'), 'Host B Project 2 must know Project 1 focus via Recent Activity Map');
+  assert.ok(!startBRes.additionalContext.includes('orderTimeoutWorker'), 'Project 1 convention must not leak into Project 2 SessionStart');
+
+  // Verify all 4 host formatters accept the rich SessionStart output under strict schemas
+  const agyStartOut = agyAdapter.formatAntigravityResponse('SessionStart', {}, startBRes);
+  assert.equal(agyStartOut.exitCode, 0);
+  const agyParsed = JSON.parse(agyStartOut.stdout);
+  assert.ok(Array.isArray(agyParsed.injectSteps) && agyParsed.injectSteps.length >= 1);
+
+  const codexStartRes = dispatchEvent(
+    { host: 'codex', eventName: 'SessionStart', sessionId: 'e2e-s2-codex', cwd: sb.projB },
+    { env: sb.env }
+  );
+  const codexStartOut = codexAdapter.formatCodexResponse('SessionStart', {}, codexStartRes);
+  assert.equal(codexStartOut.exitCode, 0);
+  const codexParsed = JSON.parse(codexStartOut.stdout);
+  assert.equal(codexParsed.hookSpecificOutput.hookEventName, 'SessionStart');
+  assert.ok(codexParsed.hookSpecificOutput.additionalContext.includes('pnpm'));
+
+  const piStartOut = piAdapter.formatPiExtensionResult('session_start', startBRes);
+  assert.ok(piStartOut && (piStartOut.additionalContext || piStartOut.message || piStartOut.systemPrompt));
+
+  // Step 3 (In Project 2): on-demand read-only query finds non-private Project 1 memory
+  const crossHits = JSON.parse(
+    runCli(['memory', 'search', 'cancelOrder 关单', '--all', '--json'], { cwd: sb.projB, env: sb.env }).stdout
+  );
+  assert.ok(crossHits.some((h) => h.id === projRule.id), 'Project 2 on-demand cross-project query should find non-private Project 1 convention');
+
+  // Step 4 (Back in Project 1): paraphrased query triggers BM25 auto-recall + Recall Receipt
+  const recallHit = dispatchEvent(
+    {
+      host: 'claude',
+      eventName: 'UserPromptSubmit',
+      sessionId: 'e2e-s3',
+      cwd: sb.projA,
+      prompt: '未支付订单超时自动关单是在哪个 worker 里处理的？',
+    },
+    { env: sb.env }
+  );
+  assert.ok(recallHit.additionalContext.includes('orderTimeoutWorker'), 'paraphrased query must recall Project 1 rule via BM25');
+  assert.ok(recallHit.additionalContext.includes('BEGIN READ-ONLY MEMORY DATA'));
+  const claudePromptOut = claudeAdapter.formatClaudeResponse('UserPromptSubmit', {}, recallHit);
+  const claudePromptParsed = JSON.parse(claudePromptOut.stdout);
+  assert.equal(claudePromptParsed.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
+
+  const receipts = memory.readRecallReceipts({ cwd: sb.projA, limit: 5, env: sb.env });
+  assert.ok(receipts.some((r) => r.hookEvent === 'UserPromptSubmit' && r.emitted.some((e) => e.id === projRule.id)));
+
+  // Step 5: Forget both memories -> next session & prompt completely stop recalling them
+  assert.equal(memory.forgetMemory(projRule.id, { cwd: sb.projA, env: sb.env }).ok, true);
+  assert.equal(memory.forgetMemory(userPref.id, { cwd: sb.projA, env: sb.env }).ok, true);
+
+  const afterForgetPrompt = dispatchEvent(
+    {
+      host: 'claude',
+      eventName: 'UserPromptSubmit',
+      sessionId: 'e2e-s4',
+      cwd: sb.projA,
+      prompt: '未支付订单超时自动关单是在哪个 worker 里处理的？',
+    },
+    { env: sb.env }
+  );
+  assert.ok(!afterForgetPrompt.additionalContext.includes('orderTimeoutWorker'), 'forgotten project rule must never be recalled again');
+
+  const afterForgetStart = dispatchEvent(
+    { host: 'antigravity', eventName: 'SessionStart', sessionId: 'e2e-s5', cwd: sb.projB },
+    { env: sb.env }
+  );
+  assert.ok(!afterForgetStart.additionalContext.includes('pnpm'), 'forgotten user preference must disappear from Memory Summary');
+});

@@ -35,7 +35,7 @@ Commands:
   evolve <observe|propose|list|diff|eval|promote|reject|rollback> [options]
   skills dedupe [--home <dir>] [--apply] [--force] [--json]
   git-pre-commit
-  memory <init|remember|forget|ignore|rollback|snapshots|promotions|explain|save|search|read|handoff|ack|doctor|instincts|promote|prune> [options]
+  memory <init|remember|forget|ignore|rollback|snapshots|promotions|explain|distill|save|search|read|handoff|ack|doctor|instincts|promote|prune> [options]
 
 Global Options:
   --home <dir>       Override target home & default HARNESS_DATA_DIR (sandbox safe)
@@ -83,6 +83,7 @@ function parseArgs(argv) {
     '--category',
     '--project',
     '--query',
+    '--file',
   ]);
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -414,6 +415,44 @@ function handleMemoryCommand(positionals, opts, env) {
     console.log(`Explain Recall for "${res.query}": selected=${res.selected.length}, emitted=${res.emitted.length}, omitted=${res.omitted.length}`);
     for (const item of res.emitted) {
       console.log(`  + [mem:${item.id}] score=${item.score} (bm25=${item.bm25Raw}, path=${item.pathBoost}, trust=${item.trustWeight}, decay=${item.timeDecay}) ${item.title}`);
+    }
+    return;
+  }
+
+  if (sub === 'distill') {
+    const applyFile = typeof opts.apply === 'string'
+      ? opts.apply
+      : (typeof opts.file === 'string' ? opts.file : (opts.apply ? positionals[1] : ''));
+    if (opts.apply || opts.file) {
+      if (!applyFile) {
+        throw new Error('memory distill --apply requires a JSON payload file path');
+      }
+      const rawJson = fs.readFileSync(path.resolve(cwd, applyFile), 'utf8');
+      const payload = JSON.parse(rawJson);
+      const res = memory.applyDistillationOutput(payload, {
+        cwd,
+        source: typeof opts.host === 'string' ? opts.host : 'host-agent',
+        dryRun: Boolean(opts['dry-run']),
+        env,
+      });
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else if (!res.ok) {
+        console.log(`Distillation rejected: ${(res.errors || []).join('; ')}`);
+      } else if (res.dryRun) {
+        console.log(`Distillation dry-run valid: digests=${res.planned.digests}, user=${res.planned.userMemories}, project=${res.planned.projectMemories}`);
+      } else {
+        console.log(`Distillation applied (digests=${res.applied.digests.length}, user=${res.applied.userMemories.length}, project=${res.applied.projectMemories.length}, pendingSessions=0)`);
+      }
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+
+    const pack = memory.packageDistillationInput({ cwd, env });
+    if (opts.json || opts.pack) {
+      console.log(JSON.stringify(pack, null, 2));
+    } else {
+      console.log(`Distillation Pack (pendingSessions=${pack.pendingSessions}, observations=${pack.observations.length}, pinned=${pack.pinnedMemories.length})`);
     }
     return;
   }
@@ -907,6 +946,7 @@ function buildHudReport({ paths, targets, cwd, rulesOpt = '' }) {
   const userMemoryEntries = memory.listMemoryEntries({ cwd, scope: 'user', status: 'active', env });
   const activityMapEntries = memory.loadActivityMap({ env });
   const recentRecallReceipts = memory.readRecallReceipts({ cwd, limit: 5, env });
+  const distillStatus = memory.getDistillStatus({ env });
   const runtime = readRuntimeTelemetry(dataDir, tryParseJson, warnings);
   const obsPath = path.join(dataDir, 'instincts', 'projects', identity.projectHash, 'observations.jsonl');
   const observations = readRecentObservations(obsPath, tryParseJson, warnings);
@@ -956,6 +996,8 @@ function buildHudReport({ paths, targets, cwd, rulesOpt = '' }) {
       userMemoryCount: userMemoryEntries.length,
       pinnedMemoryCount: [...projectMemoryEntries, ...userMemoryEntries].filter((e) => e.pinned).length,
       activityMapCount: activityMapEntries.length,
+      pendingDistillSessions: distillStatus.pendingSessions,
+      lastDistilledAt: distillStatus.lastDistilledAt,
       recentRecallReceipts,
       observationsCount: observations.count,
       recentObservations: observations.recent,
@@ -995,7 +1037,7 @@ function printHudHuman(hud) {
     console.log(`Runtime: active=0/${hud.runtime.totalSessions} | latest=none`);
   }
   console.log(
-    `Memory: Project Memory=${hud.memory.projectMemoryCount ?? 0} | User Memory=${hud.memory.userMemoryCount ?? 0} (pinned=${hud.memory.pinnedMemoryCount ?? 0}, activityMap=${hud.memory.activityMapCount ?? 0}) | instincts=${hud.memory.instinctsCount} (project=${hud.memory.projectInstinctsCount}, global=${hud.memory.globalInstinctsCount}) | vault=${hud.memory.vaultCount} (pendingHandoffs=${hud.memory.pendingHandoffsCount}) | observations=${hud.memory.observationsCount}`
+    `Memory: Project Memory=${hud.memory.projectMemoryCount ?? 0} | User Memory=${hud.memory.userMemoryCount ?? 0} (pinned=${hud.memory.pinnedMemoryCount ?? 0}, activityMap=${hud.memory.activityMapCount ?? 0}, pendingDistill=${hud.memory.pendingDistillSessions ?? 0}) | instincts=${hud.memory.instinctsCount} (project=${hud.memory.projectInstinctsCount}, global=${hud.memory.globalInstinctsCount}) | vault=${hud.memory.vaultCount} (pendingHandoffs=${hud.memory.pendingHandoffsCount}) | observations=${hud.memory.observationsCount}`
   );
   if (Array.isArray(hud.memory.recentRecallReceipts) && hud.memory.recentRecallReceipts.length > 0) {
     console.log(`Recent Recall Receipts (${hud.memory.recentRecallReceipts.length}):`);

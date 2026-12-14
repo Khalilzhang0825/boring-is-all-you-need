@@ -277,15 +277,33 @@ function handleSessionStart(event, options = {}) {
   const memory = getMemoryApi(options);
   const envMax = Number(env.HARNESS_SESSION_START_MAX_CHARS);
   const maxChars = Number.isFinite(envMax) && envMax > 0 ? envMax : 8000;
+
+  let distillReminder = '';
+  if (typeof memory.getDistillStatus === 'function') {
+    const distillStatus = memory.getDistillStatus({ env });
+    if (distillStatus && distillStatus.shouldRemind) {
+      distillReminder = `[Distillation Hint] ${distillStatus.pendingSessions} substantive session(s) ready to consolidate — run \`harness memory distill --pack\` when convenient.`;
+      if (typeof memory.markDistillReminderShown === 'function') {
+        memory.markDistillReminderShown({ env });
+      }
+    }
+  }
+
+  const bundleBudget = distillReminder
+    ? Math.max(400, maxChars - distillReminder.length - 2)
+    : maxChars;
   const bundle = memory.loadSessionStartBundle({
     cwd: event.cwd || process.cwd(),
     targetHost: event.host || 'claude',
-    maxChars,
+    maxChars: bundleBudget,
     env,
   });
 
+  const baseText = (bundle && bundle.text) || '';
+  const combinedText = [baseText, distillReminder].filter(Boolean).join('\n\n');
+
   return {
-    additionalContext: (bundle && bundle.text) || '',
+    additionalContext: combinedText.length <= maxChars ? combinedText : combinedText.slice(0, maxChars),
     warnings: [],
   };
 }
@@ -441,7 +459,16 @@ function applyPromptContextTelemetry({
 }
 
 function runPromptMemoryRecall({ event, state, memory, env, contextParts, hookEvent }) {
-  if (!event || !event.prompt || typeof memory.recall !== 'function') {
+  if (!event || !event.prompt) {
+    return;
+  }
+  if (typeof memory.detectExplicitMemoryCue === 'function') {
+    const cue = memory.detectExplicitMemoryCue(event.prompt);
+    if (cue && cue.detected && cue.hint) {
+      contextParts.push(cue.hint);
+    }
+  }
+  if (typeof memory.recall !== 'function') {
     return;
   }
   const seenKeys = state && Array.isArray(state.recalledMemoryKeys)
@@ -893,13 +920,28 @@ function handleStop(event, options = {}) {
     }
   }
 
+  const modifiedFiles = (snap && snap.modifiedFiles) || (options.state && options.state.sessionEditedFiles) || [];
+  const recentMessages = (snap && snap.recentUserMessages) || [];
+
   if (typeof memory.refreshActivityMap === 'function') {
     memory.refreshActivityMap({
       cwd,
       host: event.host || '',
       sessionId,
-      modifiedFiles: (snap && snap.modifiedFiles) || (options.state && options.state.sessionEditedFiles) || [],
-      recentMessages: (snap && snap.recentUserMessages) || [],
+      modifiedFiles,
+      recentMessages,
+      env,
+    });
+  }
+
+  if (typeof memory.recordCompletedSession === 'function') {
+    memory.recordCompletedSession({
+      cwd,
+      sessionId,
+      userMessages: recentMessages,
+      modifiedFiles,
+      toolCallCount: (options.state && options.state.toolCallCount) || 0,
+      host: event.host || '',
       env,
     });
   }
