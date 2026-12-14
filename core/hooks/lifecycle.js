@@ -857,6 +857,19 @@ function handleStop(event, options = {}) {
     });
   }
 
+  // Optional background async Distillation Worker (default OFF; detached & non-blocking).
+  if (typeof memory.spawnDistillWorkerIfNeeded === 'function') {
+    try {
+      memory.spawnDistillWorkerIfNeeded({
+        cwd,
+        env,
+        ...(options.spawnWorker ? { spawnImpl: options.spawnWorker } : {}),
+      });
+    } catch (_workerErr) {
+      // Strictly fail-silent: background worker launch never blocks or breaks Stop hook.
+    }
+  }
+
   return {
     additionalContext: '',
     warnings,

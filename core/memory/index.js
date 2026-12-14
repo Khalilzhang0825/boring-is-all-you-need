@@ -37,6 +37,12 @@ const {
   listPreWriteSnapshots,
   rollbackPreWriteSnapshot,
 } = require('./phase2-bridge');
+const {
+  resolveWorkerConfig,
+  runDistillWorker,
+  spawnDistillWorkerIfNeeded,
+  getDistillWorkerStatus,
+} = require('./distill-worker');
 
 module.exports = {
   resolveHomeDir,
@@ -65,4 +71,8 @@ module.exports = {
   createPreWriteSnapshot,
   listPreWriteSnapshots,
   rollbackPreWriteSnapshot,
+  resolveWorkerConfig,
+  runDistillWorker,
+  spawnDistillWorkerIfNeeded,
+  getDistillWorkerStatus,
 };

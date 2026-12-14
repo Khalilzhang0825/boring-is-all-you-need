@@ -724,6 +724,9 @@ function buildHudReport({ paths, targets, cwd, rulesOpt = '' }) {
   const latestSnapshot = readLatestSessionSnapshot(sessionsDir);
   const inventory = buildHookInventory(env);
   const evolve = require(path.join(REPO_ROOT, 'core', 'evolve')).getEvolveSummary({ cwd, env });
+  const worker = typeof memory.getDistillWorkerStatus === 'function'
+    ? memory.getDistillWorkerStatus({ env })
+    : null;
 
   const doctorPassed = doctor.checks.filter((c) => c.ok).length;
   const dupCheck = doctor.checks.find((c) => c.name === 'cross-host-skill-duplicates');
@@ -768,6 +771,7 @@ function buildHudReport({ paths, targets, cwd, rulesOpt = '' }) {
     },
     inventory,
     evolve,
+    worker,
     warnings,
   };
 }
@@ -827,6 +831,13 @@ function printHudHuman(hud) {
       : 'n/a';
     console.log(
       `Evolve (RSI): obs=${ev.totalObservations} | highRiskBlocks=${ev.highRiskBlocks} | proposals(pending=${ev.proposals.pending}, promoted=${ev.proposals.promoted}, rejected=${ev.proposals.rejected}) | latestEval=${evalStr}`
+    );
+  }
+  if (hud.worker) {
+    const w = hud.worker;
+    const errPart = w.lastError ? ` | lastError=${w.lastError}` : '';
+    console.log(
+      `Worker: enabled=${w.enabled} | driver=${w.driver} | status=${w.status} | lastRun=${w.lastRunAt || 'never'} | failures=${w.consecutiveFailures}/${w.maxRetries}${errPart}`
     );
   }
   if (hud.warnings.length > 0) {
