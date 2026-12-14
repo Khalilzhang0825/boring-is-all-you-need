@@ -28,6 +28,15 @@ const {
   vaultAckHandoff,
   vaultDoctor,
 } = require('./vault');
+const {
+  importCodexMemory,
+  resolveDefaultCodexMemoryDir,
+} = require('./codex-import');
+const {
+  createPreWriteSnapshot,
+  listPreWriteSnapshots,
+  rollbackPreWriteSnapshot,
+} = require('./phase2-bridge');
 
 module.exports = {
   resolveHomeDir,
@@ -51,4 +60,9 @@ module.exports = {
   vaultHandoff,
   vaultAckHandoff,
   vaultDoctor,
+  importCodexMemory,
+  resolveDefaultCodexMemoryDir,
+  createPreWriteSnapshot,
+  listPreWriteSnapshots,
+  rollbackPreWriteSnapshot,
 };

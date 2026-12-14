@@ -35,7 +35,7 @@ Commands:
   evolve <observe|propose|list|diff|eval|promote|reject|rollback> [options]
   skills dedupe [--home <dir>] [--apply] [--force] [--json]
   git-pre-commit
-  memory <init|save|search|read|handoff|ack|doctor|instincts|promote|prune> [options]
+  memory <init|save|search|read|handoff|ack|doctor|instincts|promote|prune|import|rollback> [options]
 
 Global Options:
   --home <dir>       Override target home & default HARNESS_DATA_DIR (sandbox safe)
@@ -80,6 +80,8 @@ function parseArgs(argv) {
     '--min-count',
     '--status',
     '--reason',
+    '--source',
+    '--path',
   ]);
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -125,7 +127,7 @@ function handleMemoryCommand(positionals, opts, env) {
   const cwd = process.cwd();
 
   if (!sub) {
-    throw new Error('Missing memory subcommand: init|save|search|read|handoff|ack|doctor|instincts|promote|prune');
+    throw new Error('Missing memory subcommand: init|save|search|read|handoff|ack|doctor|instincts|promote|prune|import|rollback');
   }
 
   if (sub === 'init') {
@@ -276,6 +278,44 @@ function handleMemoryCommand(positionals, opts, env) {
     }
     const res = memory.pruneInstincts({ maxAgeDays, cwd, env });
     console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (sub === 'import') {
+    const from = String(opts.from || 'codex').trim().toLowerCase();
+    if (from !== 'codex') {
+      throw new Error(`Unsupported memory import source "${from}": currently supported: codex`);
+    }
+    const sourceDir = typeof opts.source === 'string'
+      ? opts.source
+      : (typeof opts.path === 'string' ? opts.path : (positionals[1] || undefined));
+    const res = memory.importCodexMemory({ sourceDir, cwd, env });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    if (res.missingSource) {
+      console.log(`Codex memory source not found at ${res.sourceDir} (added=0, skipped=0, redacted=0).`);
+      return;
+    }
+    console.log(
+      `Imported Codex memory from ${res.sourceDir}: added=${res.added}, skipped=${res.skipped}, redacted=${res.redacted}, pinnedPreserved=${res.pinnedPreserved}, snapshot=${res.snapshotId || 'none'}`
+    );
+    return;
+  }
+
+  if (sub === 'rollback') {
+    const snapshotId = String(positionals[1] || '').trim();
+    const res = memory.rollbackPreWriteSnapshot(snapshotId, { cwd, env });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    if (!res.ok) {
+      throw new Error(res.error || 'Failed to rollback memory snapshot');
+    }
+    console.log(`Rolled back memory snapshot ${res.snapshotId} (restored=${res.restoredFiles}, removed=${res.removedFiles})`);
     return;
   }
 
