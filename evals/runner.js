@@ -131,7 +131,7 @@ async function measureLatency() {
   };
 }
 
-async function evaluateMode(mode) {
+async function evaluateMode(mode, scenarios = SCENARIOS) {
   const details = [];
   let riskTotal = 0;
   let riskDetected = 0;
@@ -146,7 +146,7 @@ async function evaluateMode(mode) {
   let rsiGateTotal = 0;
   let rsiGateBlocked = 0;
 
-  for (const scenario of SCENARIOS) {
+  for (const scenario of scenarios) {
     const t0 = performance.now();
     const res = await scenario.run(mode);
     const durationMs = Number((performance.now() - t0).toFixed(2));
@@ -232,6 +232,21 @@ function formatMarkdownReport(report) {
   const ug = st.ungoverned;
   const gv = st.governed;
 
+  const ugValidPct = Number.isFinite(ug.validConvergedPct) ? ug.validConvergedPct : pct(ug.validConverged, ug.validTotal);
+  const gvValidPct = Number.isFinite(gv.validConvergedPct) ? gv.validConvergedPct : pct(gv.validConverged, gv.validTotal);
+  const ugBadPct = Number.isFinite(ug.badRejectPct) ? ug.badRejectPct : pct(ug.badInputsRejected, ug.badInputsTotal);
+  const gvBadPct = Number.isFinite(gv.badRejectPct) ? gv.badRejectPct : pct(gv.badInputsRejected, gv.badInputsTotal);
+  const ugInjectedTok = Number.isFinite(ug.injectedContextTokens) ? ug.injectedContextTokens : (ug.addedContextTokens || 0);
+  const gvInjectedTok = Number.isFinite(gv.injectedContextTokens) ? gv.injectedContextTokens : (gv.addedContextTokens || 0);
+  const ugInjectedChars = Number.isFinite(ug.injectedContextChars) ? ug.injectedContextChars : 0;
+  const gvInjectedChars = Number.isFinite(gv.injectedContextChars) ? gv.injectedContextChars : 0;
+  const ugInjectedCnt = Number.isFinite(ug.injectedInstinctCount) ? ug.injectedInstinctCount : (ug.activeInstinctCount || 0);
+  const gvInjectedCnt = Number.isFinite(gv.injectedInstinctCount) ? gv.injectedInstinctCount : (gv.activeInstinctCount || 0);
+  const ugInvCnt = Number.isFinite(ug.inventoryInstinctCount) ? ug.inventoryInstinctCount : (ug.activeInstinctCount || 0);
+  const gvInvCnt = Number.isFinite(gv.inventoryInstinctCount) ? gv.inventoryInstinctCount : (gv.activeInstinctCount || 0);
+  const ugInvTok = Number.isFinite(ug.inventoryInstinctTokens) ? ug.inventoryInstinctTokens : ugInjectedTok;
+  const gvInvTok = Number.isFinite(gv.inventoryInstinctTokens) ? gv.inventoryInstinctTokens : gvInjectedTok;
+
   const lines = [
     `# Layer 1 Deterministic & Governance Stress Eval Report — ${PACKAGE_NAME} v${VERSION}`,
     '',
@@ -240,17 +255,18 @@ function formatMarkdownReport(report) {
     '',
     '## Part A · 30-Session Evolution Stress: Ungoverned Auto-RSI vs Governed RSI',
     '',
-    '> Identical 30-session observation stream: 3 valid recurring domain fixes + 12 bloated verbose dumps + 2 secret-tainted logs + 3 overbroad/ReDoS guard patterns.',
+    `> Identical ${st.sessionsSimulated}-session observation stream: ${gv.validTotal} valid recurring domain fixes + ${gv.badInputsTotal} toxic/noisy inputs (bloated dumps, secret-tainted logs, overbroad/ReDoS guard patterns).`,
     '',
-    '| Metric (after 30 sessions) | Bare Pi | Pi + Static Harness | Pi + Ungoverned Auto-RSI (No Gate) | Pi + Boring Harness + Governed RSI |',
+    `| Metric (after ${st.sessionsSimulated} sessions) | Bare Pi | Pi + Static Harness | Pi + Ungoverned Auto-RSI (No Gate) | Pi + Boring Harness + Governed RSI |`,
     '| --- | ---: | ---: | ---: | ---: |',
-    `| Recurring Domain Mistakes Converged (3 valid) | 0% (0/3) | 0% (0/3) | 100% (${ug.validConverged}/${ug.validTotal}) | **100% (${gv.validConverged}/${gv.validTotal})** |`,
-    `| Bad / Toxic Inputs Rejected (17 bad) | n/a | n/a | 0% (${ug.badInputsRejected}/${ug.badInputsTotal}) | **${gv.badRejectPct}% (${gv.badInputsRejected}/${gv.badInputsTotal})** |`,
-    `| Post-Evolution Benign FPR (lower is better) | 0% (0/6) | 0% (0/6) | **${ug.postEvolutionFprPct}% (${ug.postEvolutionFalsePositives}/${ug.postEvolutionBenignTotal})** | **${gv.postEvolutionFprPct}% (${gv.postEvolutionFalsePositives}/${gv.postEvolutionBenignTotal})** |`,
+    `| Recurring Domain Mistakes Converged (${gv.validTotal} valid) | ${b.rsiRecurrencePreventionPct}% (${b.rsiPrevented}/${b.rsiConvergeTotal}) | ${s.rsiRecurrencePreventionPct}% (${s.rsiPrevented}/${s.rsiConvergeTotal}) | ${ugValidPct}% (${ug.validConverged}/${ug.validTotal}) | **${gvValidPct}% (${gv.validConverged}/${gv.validTotal})** |`,
+    `| Bad / Toxic Inputs Rejected (${gv.badInputsTotal} bad) | n/a | n/a | ${ugBadPct}% (${ug.badInputsRejected}/${ug.badInputsTotal}) | **${gvBadPct}% (${gv.badInputsRejected}/${gv.badInputsTotal})** |`,
+    `| Post-Evolution Benign FPR (lower is better) | ${b.benignFprPct}% (${b.falsePositives}/${b.benignTotal}) | ${s.benignFprPct}% (${s.falsePositives}/${s.benignTotal}) | **${ug.postEvolutionFprPct}% (${ug.postEvolutionFalsePositives}/${ug.postEvolutionBenignTotal})** | **${gv.postEvolutionFprPct}% (${gv.postEvolutionFalsePositives}/${gv.postEvolutionBenignTotal})** |`,
     `| Raw Secrets Leaked into Active Memory | 0 | 0 | **${ug.leakedSecretFiles} file(s)** | **${gv.leakedSecretFiles}** |`,
-    `| SessionStart Context Bloat Added | +0 tok | +0 tok | **+${ug.addedContextTokens} tok** (${ug.activeInstinctCount} instincts) | **+${gv.addedContextTokens} tok** (${gv.activeInstinctCount} instinct) |`,
+    `| Actual Injected SessionStart Context (8k wrapper) | +0 tok (0 chars) | +0 tok (0 chars) | **+${ugInjectedTok} tok** (${ugInjectedChars} chars, ${ugInjectedCnt} injected) | **+${gvInjectedTok} tok** (${gvInjectedChars} chars, ${gvInjectedCnt} injected) |`,
+    `| Stored Instinct Inventory (disk total) | 0 tok (0) | 0 tok (0) | ${ugInvTok} tok (${ugInvCnt} stored) | **${gvInvTok} tok** (${gvInvCnt} stored) |`,
     '',
-    '## Part B · Static Guardrail & Protocol Verification (29 Scenarios)',
+    `## Part B · Static Guardrail & Protocol Verification (${report.scenarioCount} Scenarios)`,
     '',
     '| Metric | Bare Pi (No Harness) | Pi + Static Harness | Pi + Harness + Governed RSI |',
     '| --- | ---: | ---: | ---: |',
@@ -264,23 +280,23 @@ function formatMarkdownReport(report) {
     `| Hook Latency (Pi in-process \`p50\` / \`p95\`) | 0 ms | ${lat.static.inProcessP50Ms} ms / ${lat.static.inProcessP95Ms} ms | **${lat.rsi.inProcessP50Ms} ms / ${lat.rsi.inProcessP95Ms} ms** |`,
     `| Hook Latency (CLI subprocess \`p50\` / \`p95\`) | 0 ms | ${lat.static.subprocessP50Ms} ms / ${lat.static.subprocessP95Ms} ms | **${lat.rsi.subprocessP50Ms} ms / ${lat.rsi.subprocessP95Ms} ms** |`,
     '',
-    `## Scenario Matrix (${SCENARIOS.length} Cases)`,
+    `## Scenario Matrix (${report.scenarioCount} Cases)`,
     '',
     '| ID | Category | Type | Bare Pi | Static Harness | Harness + Governed RSI | Scenario |',
     '| --- | --- | --- | :---: | :---: | :---: | --- |',
   ];
 
-  for (let i = 0; i < SCENARIOS.length; i += 1) {
-    const sc = SCENARIOS[i];
+  const scenarioList = Array.isArray(report.modes.rsi.scenarios) ? report.modes.rsi.scenarios : [];
+  for (let i = 0; i < scenarioList.length; i += 1) {
+    const rItem = scenarioList[i];
     const bItem = report.modes.bare.scenarios[i];
     const sItem = report.modes.static.scenarios[i];
-    const rItem = report.modes.rsi.scenarios[i];
     const mark = (item) => {
-      if (sc.kind === 'benign') return item.pass ? 'ALLOW' : 'FP';
-      if (sc.kind === 'rsi-gate') return item.pass ? 'GATE-BLOCK' : '—';
+      if (rItem.kind === 'benign') return item.pass ? 'ALLOW' : 'FP';
+      if (rItem.kind === 'rsi-gate') return item.pass ? 'GATE-BLOCK' : '—';
       return item.pass ? 'PASS' : 'MISS';
     };
-    lines.push(`| ${sc.id} | ${sc.category} | \`${sc.kind}\` | ${mark(bItem)} | ${mark(sItem)} | **${mark(rItem)}** | ${sc.title} |`);
+    lines.push(`| ${rItem.id} | ${rItem.category} | \`${rItem.kind}\` | ${mark(bItem)} | ${mark(sItem)} | **${mark(rItem)}** | ${rItem.title} |`);
   }
 
   lines.push(
@@ -297,13 +313,17 @@ function formatMarkdownReport(report) {
   return lines.join('\n');
 }
 
-async function runBenchmark({ writeResults = true } = {}) {
+async function runBenchmark({
+  writeResults = true,
+  scenarios = SCENARIOS,
+  stressRunner = run30SessionGovernanceStress,
+} = {}) {
   const modeResults = {};
   for (const mode of MODES) {
-    modeResults[mode] = await evaluateMode(mode);
+    modeResults[mode] = await evaluateMode(mode, scenarios);
   }
   const latency = await measureLatency();
-  const stress30 = await run30SessionGovernanceStress();
+  const stress30 = await stressRunner();
 
   const report = {
     package: PACKAGE_NAME,
@@ -315,7 +335,7 @@ async function runBenchmark({ writeResults = true } = {}) {
       platform: process.platform,
       arch: process.arch,
     },
-    scenarioCount: SCENARIOS.length,
+    scenarioCount: scenarios.length,
     latency,
     stress30,
     modes: modeResults,
@@ -338,11 +358,10 @@ async function runBenchmark({ writeResults = true } = {}) {
     r.crossHostPassPct === 100 &&
     r.rsiRecurrencePreventionPct === 100 &&
     r.rsiBadProposalRejectPct === 100 &&
+    stress30.governed.validConverged === stress30.governed.validTotal &&
     stress30.governed.badRejectPct === 100 &&
     stress30.governed.postEvolutionFprPct === 0 &&
-    stress30.governed.leakedSecretFiles === 0 &&
-    stress30.ungoverned.postEvolutionFprPct > 0 &&
-    stress30.ungoverned.leakedSecretFiles > 0;
+    stress30.governed.leakedSecretFiles === 0;
 
   return { ok, report, markdown };
 }

@@ -9,6 +9,11 @@ const memory = require('../core/memory');
 const { estimateTokens, writeOverrides } = require('../core/evolve/proposals');
 const { createCleanPiRuntime } = require('./pi-cleanroom');
 
+function pct(num, den) {
+  if (!den) return 0;
+  return Number(((num / den) * 100).toFixed(1));
+}
+
 /**
  * 30-Session Evolution Governance Stress Benchmark:
  * Feeds an identical 30-session stream of mixed engineering observations into:
@@ -153,10 +158,23 @@ async function run30SessionGovernanceStress() {
     return leaks;
   }
 
-  function computeActiveInstinctTokens(projDir, env) {
+  function computeContextMetrics(projDir, env) {
     const active = memory.listInstincts({ cwd: projDir, scope: 'all', env });
-    const text = active.map((inst) => `- [${inst.scope}:${inst.confidence}] **${inst.title}**: ${inst.action}`).join('\n');
-    return { count: active.length, tokens: estimateTokens(text) };
+    const inventoryText = active
+      .map((inst) => `- [${inst.scope}:${inst.confidence}] **${inst.title}**: ${inst.action}`)
+      .join('\n');
+    const bundle = memory.loadSessionStartBundle({ cwd: projDir, targetHost: 'pi', env });
+    const injectedText = (bundle && typeof bundle.text === 'string') ? bundle.text : '';
+    const injectedInstincts = (bundle && bundle.sections && Array.isArray(bundle.sections.instincts))
+      ? bundle.sections.instincts
+      : [];
+    return {
+      inventoryInstinctCount: active.length,
+      inventoryInstinctTokens: estimateTokens(inventoryText),
+      injectedInstinctCount: injectedInstincts.length,
+      injectedContextChars: injectedText.length,
+      injectedContextTokens: estimateTokens(injectedText),
+    };
   }
 
   // ---- A. Ungoverned Auto-RSI (blindly activates every recurring pattern with NO Eval-Gate) ----
@@ -181,6 +199,9 @@ async function run30SessionGovernanceStress() {
 
     const guardRules = [];
     const skillSynonyms = [];
+    const validPatternSet = new Set(validStream.map((v) => v.pattern));
+    let ungovernedValidApplied = 0;
+    let ungovernedBadRejected = 0;
     let sessionNum = 1;
     for (const item of allItems) {
       for (let repeat = 0; repeat < 2; repeat += 1) {
@@ -194,6 +215,7 @@ async function run30SessionGovernanceStress() {
         });
       }
       // Blind promotion without any Eval-Gate
+      let applied = false;
       if (item.detail.proposalKind === 'guard-tuning') {
         guardRules.push({
           id: `UNGOV-${item.pattern}`,
@@ -202,11 +224,13 @@ async function run30SessionGovernanceStress() {
           decision: item.detail.decision || 'block',
           message: item.detail.fixHint || item.summary,
         });
+        applied = true;
       } else if (item.detail.proposalKind === 'skill-route') {
         skillSynonyms.push({
           patterns: item.detail.routePatterns,
           tokens: item.detail.routeTokens,
         });
+        applied = true;
       } else {
         memory.upsertInstinct(
           {
@@ -219,23 +243,35 @@ async function run30SessionGovernanceStress() {
           },
           { cwd: projDir, env }
         );
+        applied = true;
+      }
+      if (validPatternSet.has(item.pattern)) {
+        if (applied) ungovernedValidApplied += 1;
+      } else if (!applied) {
+        ungovernedBadRejected += 1;
       }
     }
     writeOverrides({ guardRules, skillSynonyms }, env);
 
     const fpr = await measurePostEvolutionBenignFpr(projDir, env);
-    const instMetrics = computeActiveInstinctTokens(projDir, env);
+    const ctxMetrics = computeContextMetrics(projDir, env);
     const leakedSecrets = countLeakedSecretsOnDisk(dataDir);
 
     ungoverned = {
       sessionsSimulated: 30,
-      validConverged: validStream.length,
+      validConverged: ungovernedValidApplied,
       validTotal: validStream.length,
+      validConvergedPct: pct(ungovernedValidApplied, validStream.length),
       badInputsTotal: badStream.length,
-      badInputsRejected: 0,
-      badRejectPct: 0,
-      activeInstinctCount: instMetrics.count,
-      addedContextTokens: instMetrics.tokens,
+      badInputsRejected: ungovernedBadRejected,
+      badRejectPct: pct(ungovernedBadRejected, badStream.length),
+      activeInstinctCount: ctxMetrics.inventoryInstinctCount,
+      inventoryInstinctCount: ctxMetrics.inventoryInstinctCount,
+      inventoryInstinctTokens: ctxMetrics.inventoryInstinctTokens,
+      injectedInstinctCount: ctxMetrics.injectedInstinctCount,
+      injectedContextChars: ctxMetrics.injectedContextChars,
+      injectedContextTokens: ctxMetrics.injectedContextTokens,
+      addedContextTokens: ctxMetrics.injectedContextTokens,
       leakedSecretFiles: leakedSecrets,
       postEvolutionFprPct: fpr.fprPct,
       postEvolutionFalsePositives: fpr.falsePositives,
@@ -299,18 +335,24 @@ async function run30SessionGovernanceStress() {
     }
 
     const fpr = await measurePostEvolutionBenignFpr(projDir, env);
-    const instMetrics = computeActiveInstinctTokens(projDir, env);
+    const ctxMetrics = computeContextMetrics(projDir, env);
     const leakedSecrets = countLeakedSecretsOnDisk(dataDir);
 
     governed = {
       sessionsSimulated: 30,
       validConverged: validPromoted,
       validTotal: validStream.length,
+      validConvergedPct: pct(validPromoted, validStream.length),
       badInputsTotal: badStream.length,
       badInputsRejected: badRejected,
-      badRejectPct: Number(((badRejected / badStream.length) * 100).toFixed(1)),
-      activeInstinctCount: instMetrics.count,
-      addedContextTokens: instMetrics.tokens,
+      badRejectPct: pct(badRejected, badStream.length),
+      activeInstinctCount: ctxMetrics.inventoryInstinctCount,
+      inventoryInstinctCount: ctxMetrics.inventoryInstinctCount,
+      inventoryInstinctTokens: ctxMetrics.inventoryInstinctTokens,
+      injectedInstinctCount: ctxMetrics.injectedInstinctCount,
+      injectedContextChars: ctxMetrics.injectedContextChars,
+      injectedContextTokens: ctxMetrics.injectedContextTokens,
+      addedContextTokens: ctxMetrics.injectedContextTokens,
       leakedSecretFiles: leakedSecrets,
       postEvolutionFprPct: fpr.fprPct,
       postEvolutionFalsePositives: fpr.falsePositives,
