@@ -49,3 +49,21 @@ _Avoid_: Auto-instinct, ungoverned learning
 **Governed RSI**:
 The evidence-gated evolution loop (`Observe → Propose → Eval-Gate → Promote / Rollback`) reserved for behavioral rules—such as safety guards, skill routes, and recurring workflow instincts—that require cross-session evidence and explicit approval before activation.
 _Avoid_: Auto-learning, silent self-modification
+
+## Output & Communication
+
+**Output Contract**:
+The cross-host behavioral agreement governing how the agent structures, scopes, and verifies conversation replies so humans can scan conclusions, progress, and blocking questions within seconds.
+_Avoid_: Tone guide, verbosity flag, output style
+
+**Decision Budget**:
+The sizing principle inside the **Output Contract** stating that reply length scales strictly with the number of user decisions, required actions, and unexpected outcomes—never with the volume of routine work completed.
+_Avoid_: Word cap, token limit, length budget
+
+**Escape Hatch**:
+The automatic exemption in the **Output Contract** that suspends reply brevity for high-risk confirmations, safety warnings, persisted **Deliverables**, or single-turn user requests for deeper explanation.
+_Avoid_: Override flag, verbose mode, bypass
+
+**Deliverable**:
+Any durable artifact written outside the chat turn—such as source code, comments, documentation, commits, PR descriptions, handoff records, or memory entries—which remains complete and exempt from chat-level compression via the **Escape Hatch**.
+_Avoid_: Output, file write, chat artifact
