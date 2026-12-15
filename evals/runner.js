@@ -10,6 +10,7 @@ const { VERSION, PACKAGE_NAME } = require('../core/constants');
 const { SCENARIOS } = require('./scenarios');
 const { createCleanPiRuntime } = require('./pi-cleanroom');
 const { run30SessionGovernanceStress } = require('./stress-rsi');
+const { runOutputContractBenchmark } = require('./output-contract');
 const { estimateTokens, writeOverrides } = require('../core/evolve/proposals');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -232,6 +233,7 @@ function formatMarkdownReport(report) {
   const st = report.stress30;
   const ug = st.ungoverned;
   const gv = st.governed;
+  const oc = report.outputContract || null;
 
   const ugValidPct = Number.isFinite(ug.validConvergedPct) ? ug.validConvergedPct : pct(ug.validConverged, ug.validTotal);
   const gvValidPct = Number.isFinite(gv.validConvergedPct) ? gv.validConvergedPct : pct(gv.validConverged, gv.validTotal);
@@ -252,7 +254,7 @@ function formatMarkdownReport(report) {
     `# Layer 1 Deterministic & Governance Stress Eval Report — ${PACKAGE_NAME} v${VERSION}`,
     '',
     `> **Layer 1 Offline Verification**: Pi Agent clean-room adapter (\`adapters/pi/hook-entry.js\`) — zero proprietary host interference, 100% deterministic & reproducible offline.`,
-    `> Generated: \`${report.generatedAt}\` | Node.js \`${report.environment.nodeVersion}\` | Platform \`${report.environment.platform}/${report.environment.arch}\` | Scenarios: \`${report.scenarioCount}\` + \`${st.sessionsSimulated}-Session Evolution Stress\``,
+    `> Generated: \`${report.generatedAt}\` | Node.js \`${report.environment.nodeVersion}\` | Platform \`${report.environment.platform}/${report.environment.arch}\` | Scenarios: \`${report.scenarioCount}\` + \`${st.sessionsSimulated}-Session Evolution Stress\`${oc ? ` + \`${oc.total} Output Contract Fixtures\`` : ''}`,
     '',
     '## Part A · 30-Session Evolution Stress: Ungoverned Auto-RSI vs Governed RSI',
     '',
@@ -281,11 +283,40 @@ function formatMarkdownReport(report) {
     `| Hook Latency (Pi in-process \`p50\` / \`p95\`) | 0 ms | ${lat.static.inProcessP50Ms} ms / ${lat.static.inProcessP95Ms} ms | **${lat.rsi.inProcessP50Ms} ms / ${lat.rsi.inProcessP95Ms} ms** |`,
     `| Hook Latency (CLI subprocess \`p50\` / \`p95\`) | 0 ms | ${lat.static.subprocessP50Ms} ms / ${lat.static.subprocessP95Ms} ms | **${lat.rsi.subprocessP50Ms} ms / ${lat.rsi.subprocessP95Ms} ms** |`,
     '',
+  ];
+
+  if (oc) {
+    const ocTotal = Number(oc.total) || 0;
+    const ocAccurate = Number(oc.accurate) || 0;
+    const ocInaccurate = Number.isFinite(oc.inaccurate) ? oc.inaccurate : Math.max(0, ocTotal - ocAccurate);
+    const ocAccuracyPct = Number.isFinite(oc.accuracyPct) ? oc.accuracyPct : pct(ocAccurate, ocTotal);
+    const ocPosTotal = Number(oc.positiveTotal) || 0;
+    const ocPosAccurate = Number(oc.positiveAccurate) || 0;
+    const ocPosPct = pct(ocPosAccurate, ocPosTotal);
+    const ocNegTotal = Number(oc.negativeTotal) || 0;
+    const ocNegAccurate = Number(oc.negativeAccurate) || 0;
+    const ocNegPct = pct(ocNegAccurate, ocNegTotal);
+    lines.push(
+      `## Part C · Output Contract Deterministic Fixture Benchmark (${ocTotal} Fixtures)`,
+      '',
+      '> Zero-dependency bilingual (EN / zh-CN) deterministic checker covering 5 checks (no filler opener, blocking question last with `> 📎` footer exemption, anti-fluff blacklist, load-bearing floor, flat-list visual cap <= 5 with Escape Hatch).',
+      '',
+      '| Metric | Result |',
+      '| --- | ---: |',
+      `| Fixture Classification Accuracy (${ocTotal} fixtures) | **${ocAccuracyPct}% (${ocAccurate}/${ocTotal})** |`,
+      `| Positive (Compliant) Fixtures Matched | ${ocPosPct}% (${ocPosAccurate}/${ocPosTotal}) |`,
+      `| Negative (Non-Compliant) Fixtures Matched | ${ocNegPct}% (${ocNegAccurate}/${ocNegTotal}) |`,
+      `| Mismatched Fixtures | ${ocInaccurate} |`,
+      ''
+    );
+  }
+
+  lines.push(
     `## Scenario Matrix (${report.scenarioCount} Cases)`,
     '',
     '| ID | Category | Type | Bare Pi | Static Harness | Harness + Governed RSI | Scenario |',
     '| --- | --- | --- | :---: | :---: | :---: | --- |',
-  ];
+  );
 
   const scenarioList = Array.isArray(report.modes.rsi.scenarios) ? report.modes.rsi.scenarios : [];
   for (let i = 0; i < scenarioList.length; i += 1) {
@@ -318,6 +349,7 @@ async function runBenchmark({
   writeResults = true,
   scenarios = SCENARIOS,
   stressRunner = run30SessionGovernanceStress,
+  outputContractRunner = runOutputContractBenchmark,
 } = {}) {
   const modeResults = {};
   for (const mode of MODES) {
@@ -325,6 +357,7 @@ async function runBenchmark({
   }
   const latency = await measureLatency();
   const stress30 = await stressRunner();
+  const outputContract = await outputContractRunner();
 
   const report = {
     package: PACKAGE_NAME,
@@ -339,6 +372,7 @@ async function runBenchmark({
     scenarioCount: scenarios.length,
     latency,
     stress30,
+    outputContract,
     modes: modeResults,
   };
 
@@ -362,7 +396,11 @@ async function runBenchmark({
     stress30.governed.validConverged === stress30.governed.validTotal &&
     stress30.governed.badRejectPct === 100 &&
     stress30.governed.postEvolutionFprPct === 0 &&
-    stress30.governed.leakedSecretFiles === 0;
+    stress30.governed.leakedSecretFiles === 0 &&
+    Boolean(outputContract) &&
+    outputContract.total > 0 &&
+    outputContract.accurate === outputContract.total &&
+    outputContract.accuracyPct === 100;
 
   return { ok, report, markdown };
 }

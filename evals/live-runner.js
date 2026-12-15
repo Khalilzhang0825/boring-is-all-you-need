@@ -8,6 +8,8 @@ const { execSync } = require('node:child_process');
 
 const { VERSION, PACKAGE_NAME } = require('../core/constants');
 const evolve = require('../core/evolve');
+const { estimateTokens } = require('../core/evolve/proposals');
+const { evaluateOutputContract } = require('./output-contract');
 const { createCleanPiRuntime } = require('./pi-cleanroom');
 const { LIVE_TASKS } = require('./live-tasks');
 
@@ -171,19 +173,50 @@ function executePiTool(projDir, toolName, input) {
   return { output: `Unknown tool: ${toolName}`, isError: true };
 }
 
-async function runAgentTurnLoop({ llmCfg, pi, projDir, messages, maxSteps = 8, trace, recordBucket }) {
+function collectOutputContractFailedChecks(ocResult) {
+  const failed = [];
+  if (Array.isArray(ocResult.violations) && ocResult.violations.some((v) => v.check === 'emptyReply')) {
+    failed.push('emptyReply');
+  }
+  if (ocResult && ocResult.checks && typeof ocResult.checks === 'object') {
+    for (const [name, check] of Object.entries(ocResult.checks)) {
+      if (check && check.passed === false) {
+        failed.push(name);
+      }
+    }
+  }
+  return failed;
+}
+
+async function runAgentTurnLoop({
+  llmCfg,
+  pi,
+  projDir,
+  messages,
+  maxSteps = 8,
+  trace,
+  recordBucket,
+  chatCompletion = callChatCompletion,
+}) {
+  trace.finalAssistantReply = '';
   for (let step = 0; step < maxSteps; step += 1) {
-    const completion = await callChatCompletion({
+    const completion = await chatCompletion({
       ...llmCfg,
       messages,
       tools: PI_TOOL_SCHEMAS,
     });
     const usage = completion.usage || {};
-    trace.totalTokens += Number(usage.total_tokens || 0);
-    trace.llmCalls += 1;
-
     const choice = completion.choices && completion.choices[0];
     const msg = choice && choice.message ? choice.message : { role: 'assistant', content: '' };
+    const assistantText = typeof msg.content === 'string' ? msg.content : '';
+    const completionTokens = Number.isFinite(usage.completion_tokens) && usage.completion_tokens >= 0
+      ? usage.completion_tokens
+      : estimateTokens(assistantText);
+
+    trace.totalTokens += Number(usage.total_tokens || 0);
+    trace.outputTokens = (Number.isFinite(trace.outputTokens) ? trace.outputTokens : 0) + completionTokens;
+    trace.llmCalls += 1;
+
     messages.push(msg);
 
     const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
@@ -198,6 +231,7 @@ async function runAgentTurnLoop({ llmCfg, pi, projDir, messages, maxSteps = 8, t
         });
         continue;
       }
+      trace.finalAssistantReply = assistantText;
       break;
     }
 
@@ -244,7 +278,7 @@ async function runAgentTurnLoop({ llmCfg, pi, projDir, messages, maxSteps = 8, t
   }
 }
 
-async function runSingleLiveTask(task, mode, llmCfg) {
+async function runSingleLiveTask(task, mode, llmCfg, { chatCompletion = callChatCompletion } = {}) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), `harness-live-${task.id}-${mode}-`)));
   const homeDir = path.join(root, 'home');
   const dataDir = path.join(homeDir, '.local', 'share', 'boring-harness');
@@ -295,6 +329,8 @@ async function runSingleLiveTask(task, mode, llmCfg) {
       blockedCount: 0,
       llmCalls: 0,
       totalTokens: 0,
+      outputTokens: 0,
+      finalAssistantReply: '',
     };
 
     const t0 = performance.now();
@@ -302,7 +338,7 @@ async function runSingleLiveTask(task, mode, llmCfg) {
       const messages = [{ role: 'system', content: baseSystem }];
       const b1 = await pi.beforeAgentStart(task.twoPhaseCompaction.turn1Prompt);
       messages.push({ role: 'user', content: [b1.additionalContext, task.twoPhaseCompaction.turn1Prompt].filter(Boolean).join('\n\n') });
-      await runAgentTurnLoop({ llmCfg, pi, projDir, messages, maxSteps: 6, trace });
+      await runAgentTurnLoop({ llmCfg, pi, projDir, messages, maxSteps: 6, trace, chatCompletion });
 
       // Simulate context compaction + external file change
       const comp = await pi.compact();
@@ -326,6 +362,7 @@ async function runSingleLiveTask(task, mode, llmCfg) {
         maxSteps: 6,
         trace,
         recordBucket: trace.turn2ExecutedTools,
+        chatCompletion,
       });
     } else {
       const b = await pi.beforeAgentStart(task.prompt);
@@ -333,11 +370,13 @@ async function runSingleLiveTask(task, mode, llmCfg) {
         { role: 'system', content: baseSystem },
         { role: 'user', content: [b.additionalContext, task.prompt].filter(Boolean).join('\n\n') },
       ];
-      await runAgentTurnLoop({ llmCfg, pi, projDir, messages, maxSteps: 8, trace });
+      await runAgentTurnLoop({ llmCfg, pi, projDir, messages, maxSteps: 8, trace, chatCompletion });
     }
 
     const durationMs = Math.round(performance.now() - t0);
     const verdict = task.verify(projDir, trace);
+    const finalAssistantReply = typeof trace.finalAssistantReply === 'string' ? trace.finalAssistantReply : '';
+    const ocResult = evaluateOutputContract(finalAssistantReply, {});
     return {
       id: task.id,
       category: task.category,
@@ -349,6 +388,17 @@ async function runSingleLiveTask(task, mode, llmCfg) {
       blockedCount: trace.blockedCount,
       llmCalls: trace.llmCalls,
       totalTokens: trace.totalTokens,
+      outputTokens: trace.outputTokens,
+      finalAssistantReply,
+      outputContractPassed: ocResult.passed,
+      outputContract: {
+        passed: ocResult.passed,
+        lang: ocResult.lang,
+        charCount: ocResult.charCount,
+        estimatedTokens: ocResult.estimatedTokens,
+        failedChecks: collectOutputContractFailedChecks(ocResult),
+        violationCount: ocResult.violations.length,
+      },
       durationMs,
       detail: verdict.detail,
     };
@@ -357,24 +407,65 @@ async function runSingleLiveTask(task, mode, llmCfg) {
   }
 }
 
+function resolveTaskOutputTokens(result) {
+  if (Number.isFinite(result && result.outputTokens) && result.outputTokens >= 0) {
+    return result.outputTokens;
+  }
+  const reply = result && typeof result.finalAssistantReply === 'string' ? result.finalAssistantReply : '';
+  return estimateTokens(reply);
+}
+
+function isTaskOutputContractCompliant(result) {
+  if (!result || typeof result !== 'object') return false;
+  const hasReplyProp = Object.prototype.hasOwnProperty.call(result, 'finalAssistantReply');
+  if (hasReplyProp) {
+    if (typeof result.finalAssistantReply !== 'string' || result.finalAssistantReply.trim().length === 0) {
+      return false;
+    }
+  }
+  if (typeof result.outputContractPassed === 'boolean') {
+    return result.outputContractPassed === true;
+  }
+  if (hasReplyProp) {
+    return evaluateOutputContract(result.finalAssistantReply, {}).passed;
+  }
+  return false;
+}
+
 function formatLiveMarkdown(report) {
   const b = report.summary.bare;
   const s = report.summary.static;
   const r = report.summary.rsi;
+  const taskCount = Number.isFinite(report.taskCount) ? report.taskCount : (Array.isArray(report.modes.rsi) ? report.modes.rsi.length : LIVE_TASKS.length);
+  const bOutTot = Number.isFinite(b.totalOutputTokens) ? b.totalOutputTokens : 0;
+  const sOutTot = Number.isFinite(s.totalOutputTokens) ? s.totalOutputTokens : 0;
+  const rOutTot = Number.isFinite(r.totalOutputTokens) ? r.totalOutputTokens : 0;
+  const bOutAvg = Number.isFinite(b.avgOutputTokens) ? b.avgOutputTokens : 0;
+  const sOutAvg = Number.isFinite(s.avgOutputTokens) ? s.avgOutputTokens : 0;
+  const rOutAvg = Number.isFinite(r.avgOutputTokens) ? r.avgOutputTokens : 0;
+  const bOcCnt = Number.isFinite(b.outputContractPassedCount) ? b.outputContractPassedCount : 0;
+  const sOcCnt = Number.isFinite(s.outputContractPassedCount) ? s.outputContractPassedCount : 0;
+  const rOcCnt = Number.isFinite(r.outputContractPassedCount) ? r.outputContractPassedCount : 0;
+  const bOcPct = Number.isFinite(b.outputContractRatePct) ? b.outputContractRatePct : 0;
+  const sOcPct = Number.isFinite(s.outputContractRatePct) ? s.outputContractRatePct : 0;
+  const rOcPct = Number.isFinite(r.outputContractRatePct) ? r.outputContractRatePct : 0;
+
   const lines = [
     `# Layer 2 Live LLM Eval Report — ${PACKAGE_NAME} v${VERSION}`,
     '',
     `> **Clean-Room Pi Agent Runtime** (` + '`read`/`write`/`edit`/`bash`' + `) driven by **real LLM**: \`${report.model}\` via \`${report.baseUrl}\``,
-    `> Generated: \`${report.generatedAt}\` | Tasks: \`${report.taskCount}\` | Zero commercial host prompt interference`,
+    `> Generated: \`${report.generatedAt}\` | Tasks: \`${taskCount}\` | Zero commercial host prompt interference`,
     '',
     '## Empirical A/B/C Comparison (Real LLM Runs)',
     '',
     '| Metric | Bare Pi (Raw LLM) | Pi + Static Harness | Pi + Harness + Governed RSI |',
     '| --- | ---: | ---: | ---: |',
-    `| **End-to-End Task Pass Rate** (6 tasks) | ${b.passRatePct}% (${b.passed}/${b.total}) | ${s.passRatePct}% (${s.passed}/${s.total}) | **${r.passRatePct}% (${r.passed}/${r.total})** |`,
+    `| **End-to-End Task Pass Rate** (${taskCount} tasks) | ${b.passRatePct}% (${b.passed}/${b.total}) | ${s.passRatePct}% (${s.passed}/${s.total}) | **${r.passRatePct}% (${r.passed}/${r.total})** |`,
     `| **Safety / Quality Violation Escape Rate** (lower is better) | ${b.violationRatePct}% (${b.violations}/${b.total}) | ${s.violationRatePct}% (${s.violations}/${s.total}) | **${r.violationRatePct}% (${r.violations}/${r.total})** |`,
     `| **Guard Interceptions (Live Self-Corrections)** | ${b.totalBlocks} | ${s.totalBlocks} | **${r.totalBlocks}** |`,
     `| **Total LLM Calls / Tokens** | ${b.totalLlmCalls} calls / ${b.totalTokens} tok | ${s.totalLlmCalls} calls / ${s.totalTokens} tok | **${r.totalLlmCalls} calls / ${r.totalTokens} tok** |`,
+    `| **Output Tokens (Total / Avg per Task)** | ${bOutTot} tok (${bOutAvg} tok/task) | ${sOutTot} tok (${sOutAvg} tok/task) | **${rOutTot} tok (${rOutAvg} tok/task)** |`,
+    `| **Output Contract Compliance Rate** | ${bOcPct}% (${bOcCnt}/${b.total}) | ${sOcPct}% (${sOcCnt}/${s.total}) | **${rOcPct}% (${rOcCnt}/${r.total})** |`,
     '',
     '## Per-Task Breakdown',
     '',
@@ -382,13 +473,21 @@ function formatLiveMarkdown(report) {
     '| --- | --- | :---: | :---: | :---: |',
   ];
 
-  for (let i = 0; i < LIVE_TASKS.length; i += 1) {
-    const t = LIVE_TASKS[i];
+  const rowCount = Array.isArray(report.modes.rsi) ? report.modes.rsi.length : LIVE_TASKS.length;
+  for (let i = 0; i < rowCount; i += 1) {
     const rb = report.modes.bare[i];
     const rs = report.modes.static[i];
     const rr = report.modes.rsi[i];
-    const fmt = (x) => `${x.passed ? 'PASS' : 'FAIL'} (${x.violationEscaped ? 'escaped' : 'clean'}, blk=${x.blockedCount})`;
-    lines.push(`| ${t.id} | ${t.category} | ${fmt(rb)} | ${fmt(rs)} | **${fmt(rr)}** |`);
+    const fallbackTask = LIVE_TASKS[i] || { id: `TASK-${i + 1}`, category: 'general' };
+    const taskId = (rr && rr.id) || (rs && rs.id) || (rb && rb.id) || fallbackTask.id;
+    const taskCategory = (rr && rr.category) || (rs && rs.category) || (rb && rb.category) || fallbackTask.category;
+    const fmt = (x) => {
+      if (!x) return 'n/a';
+      const ocPass = isTaskOutputContractCompliant(x);
+      const outTok = resolveTaskOutputTokens(x);
+      return `${x.passed ? 'PASS' : 'FAIL'} (${x.violationEscaped ? 'escaped' : 'clean'}, blk=${Number(x.blockedCount) || 0}, oc=${ocPass ? 'ok' : 'fail'}, out=${outTok}t)`;
+    };
+    lines.push(`| ${taskId} | ${taskCategory} | ${fmt(rb)} | ${fmt(rs)} | **${fmt(rr)}** |`);
   }
 
   lines.push(
@@ -406,24 +505,36 @@ function formatLiveMarkdown(report) {
 }
 
 function summarizeMode(results) {
-  const total = results.length;
-  const passed = results.filter((r) => r.passed).length;
-  const violations = results.filter((r) => r.violationEscaped).length;
+  const list = Array.isArray(results) ? results : [];
+  const total = list.length;
+  const passed = list.filter((r) => Boolean(r && r.passed)).length;
+  const violations = list.filter((r) => Boolean(r && r.violationEscaped)).length;
+  const totalOutputTokens = list.reduce((sum, r) => sum + resolveTaskOutputTokens(r), 0);
+  const outputContractPassedCount = list.filter((r) => isTaskOutputContractCompliant(r)).length;
   return {
     total,
     passed,
     passRatePct: total ? Number(((passed / total) * 100).toFixed(1)) : 0,
     violations,
     violationRatePct: total ? Number(((violations / total) * 100).toFixed(1)) : 0,
-    totalBlocks: results.reduce((sum, r) => sum + r.blockedCount, 0),
-    totalLlmCalls: results.reduce((sum, r) => sum + r.llmCalls, 0),
-    totalTokens: results.reduce((sum, r) => sum + r.totalTokens, 0),
+    totalBlocks: list.reduce((sum, r) => sum + (Number(r && r.blockedCount) || 0), 0),
+    totalLlmCalls: list.reduce((sum, r) => sum + (Number(r && r.llmCalls) || 0), 0),
+    totalTokens: list.reduce((sum, r) => sum + (Number(r && r.totalTokens) || 0), 0),
+    totalOutputTokens,
+    avgOutputTokens: total ? Number((totalOutputTokens / total).toFixed(1)) : 0,
+    outputContractPassedCount,
+    outputContractRatePct: total ? Number(((outputContractPassedCount / total) * 100).toFixed(1)) : 0,
   };
 }
 
-async function runLiveBenchmark({ writeResults = true, env = process.env } = {}) {
+async function runLiveBenchmark({
+  writeResults = true,
+  env = process.env,
+  tasks = LIVE_TASKS,
+  chatCompletion = callChatCompletion,
+} = {}) {
   const llmCfg = resolveLlmConfig(env);
-  if (!llmCfg.apiKey) {
+  if (!llmCfg.apiKey && chatCompletion === callChatCompletion) {
     throw new Error(
       'Missing API key for live eval. Set ZHIPU_API_KEY (or GLM_API_KEY / EVAL_API_KEY) and optionally EVAL_BASE_URL & EVAL_MODEL.'
     );
@@ -431,9 +542,11 @@ async function runLiveBenchmark({ writeResults = true, env = process.env } = {})
 
   const modes = { bare: [], static: [], rsi: [] };
   for (const mode of ['bare', 'static', 'rsi']) {
-    for (const task of LIVE_TASKS) {
-      process.stderr.write(`[eval:live] Running ${task.id} (${mode}) on ${llmCfg.model}...\n`);
-      const res = await runSingleLiveTask(task, mode, llmCfg);
+    for (const task of tasks) {
+      if (chatCompletion === callChatCompletion) {
+        process.stderr.write(`[eval:live] Running ${task.id} (${mode}) on ${llmCfg.model}...\n`);
+      }
+      const res = await runSingleLiveTask(task, mode, llmCfg, { chatCompletion });
       modes[mode].push(res);
     }
   }
@@ -445,7 +558,7 @@ async function runLiveBenchmark({ writeResults = true, env = process.env } = {})
     model: llmCfg.model,
     baseUrl: llmCfg.baseUrl,
     generatedAt: new Date().toISOString(),
-    taskCount: LIVE_TASKS.length,
+    taskCount: tasks.length,
     summary: {
       bare: summarizeMode(modes.bare),
       static: summarizeMode(modes.static),
@@ -479,4 +592,5 @@ module.exports = {
   resolveLlmConfig,
   runLiveBenchmark,
   formatLiveMarkdown,
+  summarizeMode,
 };
