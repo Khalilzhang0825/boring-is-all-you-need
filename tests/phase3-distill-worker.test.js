@@ -342,8 +342,8 @@ test('Worker HTTP driver: real loopback OpenAI/Ollama server via native fetch me
     assert.equal(fs.readFileSync(summaryPath, 'utf8'), `## User Preferences\n${pinnedLine}\n`);
   } finally {
     await mockServer.close();
-    fs.rmSync(tmpHome, { recursive: true, force: true });
-    fs.rmSync(tmpProject, { recursive: true, force: true });
+    fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(tmpProject, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -486,8 +486,8 @@ test('Worker fault injection: network down, timeout, 429, 500, invalid JSON, and
     assert.deepEqual(snapshotMemoryHashes(), beforeHashes);
   } finally {
     await mockServer.close();
-    fs.rmSync(tmpHome, { recursive: true, force: true });
-    fs.rmSync(tmpProject, { recursive: true, force: true });
+    fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(tmpProject, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -644,8 +644,8 @@ test('Stop hook E2E: detached background runner completes asynchronously without
     assert.ok(fs.readFileSync(summaryPath, 'utf8').includes('Detached async distillation works cleanly'));
   } finally {
     await mockServer.close();
-    fs.rmSync(tmpHome, { recursive: true, force: true });
-    fs.rmSync(tmpProject, { recursive: true, force: true });
+    fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(tmpProject, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
