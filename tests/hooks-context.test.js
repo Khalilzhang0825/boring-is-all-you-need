@@ -1780,3 +1780,106 @@ test('Ticket #19: SessionStart appends one-line RSI notice for mature pending pr
   );
   assert.doesNotMatch(startAfterReject.additionalContext, /\[Governed RSI\]/, 'Rejected proposal must stay silent without new evidence');
 });
+
+test('Ticket #33: Post-compaction recovery banner appends 1-line Output Contract re-anchor before optional ReplyStatus', (t) => {
+  const dataDir = makeTempDir('harness-t33-data-');
+  const projectDir = makeTempDir('harness-t33-proj-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  fs.mkdirSync(path.join(projectDir, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(projectDir, 'docs', 'STATUS.md'), '# STATUS\n- Active release: v5.1.0\n', 'utf8');
+  fs.writeFileSync(path.join(projectDir, 'docs', 'HANDOFF.md'), '# HANDOFF\n- Verify banner order\n', 'utf8');
+  const sourceFile = path.join(projectDir, 'service.js');
+  fs.writeFileSync(sourceFile, 'export const ready = true;\n', 'utf8');
+
+  const env = baseEnv(dataDir, {
+    HARNESS_GLOBAL_SKILLS_DIR: 'off',
+    HARNESS_SKILL_VAULT_INDEX: 'off',
+    HARNESS_REPLY_STATUS: '',
+  });
+
+  // Seed a prior Read so GateGuard allows editing before compaction
+  dispatchEvent(
+    { host: 'claude', eventName: 'PostToolUse', sessionId: 't33-default', cwd: projectDir, toolName: 'Read', toolInput: { filePath: sourceFile } },
+    { env }
+  );
+  const beforeCompactEdit = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 't33-default', cwd: projectDir, toolName: 'Edit', toolInput: { filePath: sourceFile } },
+    { env }
+  );
+  assert.equal(beforeCompactEdit.decision, 'allow');
+
+  // 1. Default env (HARNESS_REPLY_STATUS silent): SessionStart(compact) via unified dispatcher
+  const defaultRes = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', source: 'compact', sessionId: 't33-default', cwd: projectDir },
+    { env }
+  );
+  assert.equal(defaultRes.decision, 'allow');
+  assert.ok(defaultRes.additionalContext.length <= 8000, 'Default PostCompact output must stay within 8,000-char budget');
+
+  const defaultBannerLines = defaultRes.additionalContext.split('\n\n')[0].split('\n');
+  assert.equal(defaultBannerLines.length, 4, `Expected 4 banner lines in default env, got:\n${defaultBannerLines.join('\n')}`);
+  assert.equal(defaultBannerLines[0], '[Harness Post-Compaction Recovery]');
+  assert.match(defaultBannerLines[1], /GateGuard/i);
+  assert.match(defaultBannerLines[2], /docs\/STATUS\.md.*docs\/HANDOFF\.md.*git status/);
+
+  // Line 4 is the single-line Output Contract re-anchor covering all four core pillars
+  const reminderLine = defaultBannerLines[3];
+  assert.match(reminderLine, /Output Contract/i);
+  assert.match(reminderLine, /conclusions/i);
+  assert.match(reminderLine, /Decision Budget/i);
+  assert.match(reminderLine, /multi-step progress/i);
+  assert.match(reminderLine, /blocking questions? last/i);
+  assert.match(reminderLine, /load-bearing/i);
+
+  // Default env must remain completely silent on [ReplyStatus] / > 📎
+  assert.doesNotMatch(defaultRes.additionalContext, /\[ReplyStatus/);
+  assert.doesNotMatch(defaultRes.additionalContext, /> 📎/);
+
+  // Existing GateGuard read invalidation still enforced after compaction
+  const afterCompactEdit = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 't33-default', cwd: projectDir, toolName: 'Edit', toolInput: { filePath: sourceFile } },
+    { env }
+  );
+  assert.equal(afterCompactEdit.decision, 'block');
+  assert.match(afterCompactEdit.reason, /GateGuard/);
+
+  // 2. Opt-in env (HARNESS_REPLY_STATUS=1): PostCompact via unified dispatcher
+  const optInEnv = { ...env, HARNESS_REPLY_STATUS: '1' };
+  const optInRes = dispatchEvent(
+    { host: 'codex', eventName: 'PostCompact', sessionId: 't33-optin', cwd: projectDir },
+    { env: optInEnv }
+  );
+  assert.equal(optInRes.decision, 'allow');
+  assert.ok(optInRes.additionalContext.length <= 8000, 'Opt-in PostCompact output must stay within 8,000-char budget');
+
+  const optInBannerLines = optInRes.additionalContext.split('\n\n')[0].split('\n');
+  assert.equal(optInBannerLines.length, 5, `Expected 5 banner lines with HARNESS_REPLY_STATUS=1, got:\n${optInBannerLines.join('\n')}`);
+  assert.equal(optInBannerLines[0], '[Harness Post-Compaction Recovery]');
+  assert.match(optInBannerLines[1], /GateGuard/i);
+  assert.match(optInBannerLines[2], /docs\/STATUS\.md.*docs\/HANDOFF\.md.*git status/);
+  assert.equal(optInBannerLines[3], reminderLine, 'Output Contract reminder must precede [ReplyStatus]');
+  assert.match(optInBannerLines[4], /\[ReplyStatus.*?\]: > 📎 /);
+
+  // 3. Tight context budget (700 chars) preserves the entire recovery banner including Output Contract line and ReplyStatus
+  const tightOptInRes = dispatchEvent(
+    { host: 'codex', eventName: 'PostCompact', sessionId: 't33-tight', cwd: projectDir },
+    { env: { ...optInEnv, HARNESS_SESSION_START_MAX_CHARS: '700' } }
+  );
+  assert.ok(
+    tightOptInRes.additionalContext.length <= 700,
+    `Expected tight PostCompact <= 700 chars, got ${tightOptInRes.additionalContext.length}`
+  );
+  assert.match(tightOptInRes.additionalContext, /Output Contract/);
+  assert.match(tightOptInRes.additionalContext, /\[ReplyStatus.*?\]: > 📎 /);
+
+  // 4. ADR-0005 zero per-turn tax: ordinary UserPromptSubmit must NOT inject Output Contract reminder
+  const promptRes = dispatchEvent(
+    { host: 'claude', eventName: 'UserPromptSubmit', sessionId: 't33-default', cwd: projectDir, prompt: 'continue with tests' },
+    { env }
+  );
+  assert.doesNotMatch(promptRes.additionalContext, /Output Contract/);
+});

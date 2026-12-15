@@ -38,6 +38,7 @@ function buildPostCompactBanner(env = process.env) {
     '[Harness Post-Compaction Recovery]',
     'Context was just compacted. Prior in-context file reads have been invalidated (GateGuard requires re-reading files before editing).',
     'Before proceeding: re-read `docs/STATUS.md` and `docs/HANDOFF.md`, and verify `git status`.',
+    'Output Contract: lead with conclusions (Decision Budget), anchor multi-step progress, put blocking questions last, and keep load-bearing negations/numbers/errors.',
   ];
   if (isReplyStatusEnabled(env)) {
     lines.push(formatReplyStatus('已触发上下文压缩，已恢复 STATUS/HANDOFF 并重置读门禁'));
