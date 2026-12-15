@@ -342,8 +342,8 @@ test('Worker HTTP driver: real loopback OpenAI/Ollama server via native fetch me
     assert.equal(fs.readFileSync(summaryPath, 'utf8'), `## User Preferences\n${pinnedLine}\n`);
   } finally {
     await mockServer.close();
-    fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    fs.rmSync(tmpProject, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await fs.promises.rm(tmpHome, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    await fs.promises.rm(tmpProject, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
   }
 });
 
@@ -486,8 +486,8 @@ test('Worker fault injection: network down, timeout, 429, 500, invalid JSON, and
     assert.deepEqual(snapshotMemoryHashes(), beforeHashes);
   } finally {
     await mockServer.close();
-    fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    fs.rmSync(tmpProject, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await fs.promises.rm(tmpHome, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    await fs.promises.rm(tmpProject, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
   }
 });
 
@@ -629,10 +629,10 @@ test('Stop hook E2E: detached background runner completes asynchronously without
     const stopElapsedMs = Date.now() - startMs;
     assert.ok(stopElapsedMs < 500, `handleStop must return immediately without waiting for HTTP (took ${stopElapsedMs}ms)`);
 
-    // Wait up to 3s for detached child process to complete
+    // Wait up to 3s for detached child process to finish & release lock
     const deadline = Date.now() + 3000;
     let status = getDistillWorkerStatus({ env });
-    while (status.status !== 'ok' && Date.now() < deadline) {
+    while ((status.status !== 'ok' || status.locked) && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 50));
       status = getDistillWorkerStatus({ env });
     }
@@ -644,8 +644,8 @@ test('Stop hook E2E: detached background runner completes asynchronously without
     assert.ok(fs.readFileSync(summaryPath, 'utf8').includes('Detached async distillation works cleanly'));
   } finally {
     await mockServer.close();
-    fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    fs.rmSync(tmpProject, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await fs.promises.rm(tmpHome, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    await fs.promises.rm(tmpProject, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
   }
 });
 
