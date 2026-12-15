@@ -511,7 +511,7 @@ function runDoctor({ homeDir, dataDir, env, targets, repoRoot = REPO_ROOT, rules
     );
   }
 
-  // 4. Memory vault doctor & cross-host skill deduplication guard
+  // 4. Memory vault doctor, distillation worker status & cross-host skill deduplication guard
   checks.push(
     safeCheck('memory-vault-doctor', () => {
       const { vaultDoctor } = require(path.join(repoRoot, 'core', 'memory'));
@@ -519,6 +519,29 @@ function runDoctor({ homeDir, dataDir, env, targets, repoRoot = REPO_ROOT, rules
       return {
         ok: Boolean(res && res.ok),
         detail: res && res.ok ? 'Memory vault healthy' : `Vault issues: ${(res && res.issues || []).join('; ')}`,
+      };
+    })
+  );
+
+  checks.push(
+    safeCheck('distill-worker', () => {
+      const { getDistillWorkerStatus } = require(path.join(repoRoot, 'core', 'memory'));
+      const ws = getDistillWorkerStatus({ env });
+      if (!ws.enabled) {
+        return {
+          ok: true,
+          detail: 'Background distillation worker disabled (default off)',
+        };
+      }
+      if (ws.status === 'error') {
+        return {
+          ok: false,
+          detail: `Background worker error (driver=${ws.driver}, failures=${ws.consecutiveFailures}/${ws.maxRetries}, lastRun=${ws.lastRunAt || 'n/a'}): ${ws.lastError || 'unknown error'}`,
+        };
+      }
+      return {
+        ok: true,
+        detail: `Background worker enabled (driver=${ws.driver}, status=${ws.status}, lastRun=${ws.lastRunAt || 'never'})`,
       };
     })
   );

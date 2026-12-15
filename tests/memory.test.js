@@ -403,21 +403,23 @@ test('observations heuristically promote to instincts, promote to global, and pr
   assert.equal(inst.scope, 'project');
   assert.ok(inst.confidence >= 0.4 && inst.confidence <= 0.7);
 
-  // Single project < 0.8 -> autoEligible false
+  // Single project -> blocked by Governed RSI Eval-Gate (requires >= 2 projects for global promotion)
   const lowPromo = memory.promoteInstinct(inst.id, { cwd: sb.projA, env: sb.env });
-  assert.equal(lowPromo.promoted, true);
+  assert.equal(lowPromo.promoted, false);
+  assert.equal(lowPromo.blocked, true);
   assert.equal(lowPromo.autoEligible, false);
 
-  // Seen in 2+ projects -> autoEligible true
+  // Seen in 2+ projects -> passes Eval-Gate and promotes cleanly to global
   memory.upsertInstinct(
-    { id: 'shared-rule', title: 'Shared rule', scope: 'project', confidence: 0.55, action: 'Check null' },
+    { id: 'shared-rule', title: 'Shared rule', scope: 'project', confidence: 0.75, action: 'Check null before dereferencing' },
     { cwd: sb.projA, env: sb.env }
   );
   memory.upsertInstinct(
-    { id: 'shared-rule', title: 'Shared rule', scope: 'project', confidence: 0.55, action: 'Check null' },
+    { id: 'shared-rule', title: 'Shared rule', scope: 'project', confidence: 0.75, action: 'Check null before dereferencing' },
     { cwd: sb.projB, env: sb.env }
   );
   const crossPromo = memory.promoteInstinct('shared-rule', { cwd: sb.projA, env: sb.env });
+  assert.equal(crossPromo.promoted, true);
   assert.equal(crossPromo.autoEligible, true);
 
   // Backdate and prune
@@ -823,4 +825,217 @@ test('sessions.js guards against self-feeding compaction prose, parses Antigravi
     env: sb.env,
   });
   assert.ok(prefixSessionBundle.sections.lastSession.includes('BEGIN PRIOR-SESSION SUMMARY'), 'Prefix-only match must NOT suppress snapshot');
+});
+
+test('Ticket #15: final output budget wrapper preserves high-priority instincts/handoffs and closing boundary under oversized STATUS.md & CJK text', (t) => {
+  const sb = makeSandbox(t);
+  fs.mkdirSync(path.join(sb.projA, 'docs'), { recursive: true });
+  const oversizedStatus = `# STATUS\n${'中文状态说明与架构进展详情-ArchitectureStatusLine-'.repeat(300)}\n`;
+  assert.ok(oversizedStatus.length > 8500);
+  fs.writeFileSync(path.join(sb.projA, 'docs', 'STATUS.md'), oversizedStatus, 'utf8');
+
+  memory.upsertInstinct(
+    {
+      id: 'critical-instinct',
+      title: 'Always run targeted tests before commit',
+      scope: 'project',
+      confidence: 0.92,
+      action: 'Run node --test on changed modules before committing',
+    },
+    { cwd: sb.projA, env: sb.env }
+  );
+  memory.vaultHandoff(
+    {
+      fromHost: 'codex',
+      toHost: 'claude',
+      title: 'Verify payment retry guard',
+      body: 'Check idempotency key handling in worker.js',
+    },
+    { cwd: sb.projA, env: sb.env }
+  );
+  memory.saveSessionSnapshot({ cwd: sb.projA, sessionId: 'prev-sess', env: sb.env });
+
+  // Default 8,000-char cap: instincts and pending handoffs MUST survive oversized STATUS.md
+  const bundle8k = memory.loadSessionStartBundle({
+    cwd: sb.projA,
+    targetHost: 'claude',
+    env: sb.env,
+  });
+  assert.ok(bundle8k.text.length <= 8000, `Expected <= 8000 chars, got ${bundle8k.text.length}`);
+  assert.equal(bundle8k.truncated, true);
+  assert.ok(bundle8k.text.includes('Always run targeted tests before commit'), 'High-priority instinct must not be crowded out by STATUS.md');
+  assert.ok(bundle8k.text.includes('Verify payment retry guard'), 'Pending handoff must not be crowded out by STATUS.md');
+  if (bundle8k.text.includes('--- BEGIN PRIOR-SESSION SUMMARY ---')) {
+    assert.ok(bundle8k.text.includes('--- END PRIOR-SESSION SUMMARY ---'), 'Closing prior-session boundary must never be truncated');
+  }
+
+  // Tight explicit cap with banner + prior session: closing boundary must remain intact or omitted cleanly
+  const banner = '[Harness Post-Compaction Recovery]\nContext was just compacted.\nRe-read STATUS.md.';
+  const tightWithBanner = memory.loadSessionStartBundle({
+    cwd: sb.projA,
+    targetHost: 'claude',
+    banner,
+    maxChars: 1200,
+    env: sb.env,
+  });
+  assert.ok(tightWithBanner.text.length <= 1200, `Expected <= 1200 chars, got ${tightWithBanner.text.length}`);
+  assert.ok(tightWithBanner.text.startsWith(banner));
+  assert.ok(tightWithBanner.text.includes('Verify payment retry guard'));
+  assert.ok(tightWithBanner.text.includes('Always run targeted tests before commit'));
+  if (tightWithBanner.text.includes('--- BEGIN PRIOR-SESSION SUMMARY ---')) {
+    assert.ok(tightWithBanner.text.includes('--- END PRIOR-SESSION SUMMARY ---'));
+  }
+
+  // Direct fitFinalContextOutput check with large prior session and moderate status
+  const wrapped = memory.fitFinalContextOutput({
+    banner: '[Banner] 测试横幅 🚀',
+    header: '[Header] project=demo',
+    sections: [
+      { id: 'handoffs', heading: '## Pending Handoffs', priority: 100, renderOrder: 20, items: ['### Handoff A\nDo X'] },
+      { id: 'instincts', heading: '## Active Instincts', priority: 90, renderOrder: 30, items: ['- [project:0.9] **Rule 1**: Check Y'] },
+      { id: 'statusDoc', heading: '## Project Status', priority: 50, renderOrder: 10, content: 'Short status', allowTruncate: true },
+    ],
+    priorSession: 'Prior line 中文内容 '.repeat(200),
+    maxChars: 900,
+  });
+  assert.ok(wrapped.text.length <= 900);
+  assert.equal(wrapped.truncated, true);
+  assert.ok(wrapped.text.includes('--- BEGIN PRIOR-SESSION SUMMARY ---'));
+  assert.ok(wrapped.text.includes('--- END PRIOR-SESSION SUMMARY ---'));
+  assert.ok(wrapped.text.includes('Rule 1'));
+  assert.ok(wrapped.text.includes('Handoff A'));
+});
+
+test('Ticket #15: pending handoffs are filtered before limit cap and deduplicated across docs/HANDOFF.md and vault after ack', (t) => {
+  const sb = makeSandbox(t);
+
+  // 1. Create 1 older pending handoff first, then 10 newer acknowledged handoffs
+  memory.vaultHandoff(
+    {
+      fromHost: 'codex',
+      toHost: 'claude',
+      title: 'Surviving pending handoff',
+      body: 'Must still be recalled after 10 newer acknowledged handoffs',
+    },
+    { cwd: sb.projA, env: sb.env }
+  );
+
+  for (let i = 1; i <= 10; i += 1) {
+    const oldH = memory.vaultHandoff(
+      {
+        fromHost: 'codex',
+        toHost: 'claude',
+        title: `Old acked handoff ${i}`,
+        body: `Completed work ${i}`,
+      },
+      { cwd: sb.projA, env: sb.env }
+    );
+    const ackRes = memory.vaultAckHandoff(oldH.id, { cwd: sb.projA, env: sb.env });
+    assert.equal(ackRes.ok, true);
+  }
+
+  const bundlePending = memory.loadSessionStartBundle({
+    cwd: sb.projA,
+    targetHost: 'claude',
+    env: sb.env,
+  });
+  assert.ok(
+    bundlePending.text.includes('Surviving pending handoff'),
+    'Pending handoff must be recalled even when 10 newer acknowledged handoffs exist'
+  );
+  assert.ok(!bundlePending.text.includes('Old acked handoff 1'));
+
+  // 2. Shared handoff ID between docs/HANDOFF.md and vault, plus dual-side dedup on ack
+  const dualH = memory.vaultHandoff(
+    {
+      fromHost: 'claude',
+      toHost: 'codex',
+      title: 'Dual stored handoff',
+      body: 'Check migration script before deploy',
+      appendDocsHandoff: true,
+    },
+    { cwd: sb.projB, env: sb.env }
+  );
+  const docsRawBefore = fs.readFileSync(dualH.docsHandoffPath, 'utf8');
+  assert.ok(docsRawBefore.includes(dualH.id), 'docs/HANDOFF.md must contain the shared handoff ID');
+
+  // While pending, should appear once (no duplicate between docs/HANDOFF.md and vault)
+  const bundleDualPending = memory.loadSessionStartBundle({
+    cwd: sb.projB,
+    targetHost: 'codex',
+    env: sb.env,
+  });
+  const pendingOccurrences = bundleDualPending.text.split('Check migration script before deploy').length - 1;
+  assert.equal(pendingOccurrences, 1, 'Pending dual handoff should not be duplicated between docs/HANDOFF.md and vault');
+
+  // After ack, docs/HANDOFF.md retains the archived section, while SessionStart no longer shows it
+  const ackDual = memory.vaultAckHandoff(dualH.id, { cwd: sb.projB, env: sb.env });
+  assert.equal(ackDual.ok, true);
+
+  const docsRawAfter = fs.readFileSync(dualH.docsHandoffPath, 'utf8');
+  assert.ok(docsRawAfter.includes('Dual stored handoff'), 'docs/HANDOFF.md must retain archived handoff');
+  assert.ok(docsRawAfter.includes('Check migration script before deploy'), 'docs/HANDOFF.md must retain archived body');
+
+  const bundleDualAfterAck = memory.loadSessionStartBundle({
+    cwd: sb.projB,
+    targetHost: 'codex',
+    env: sb.env,
+  });
+  assert.equal(bundleDualAfterAck.sections.handoffs, '', 'Acknowledged handoff must not reappear in SessionStart');
+  assert.ok(!bundleDualAfterAck.text.includes('Check migration script before deploy'));
+});
+
+test('Ticket #17: multi-line PEM/token secret redaction scrubs before truncation and leaves zero residue on disk', (t) => {
+  const sb = makeSandbox(t);
+  const pemBody1 = 'MIIEpAIBAAKCAQEAtokenbodyline1synthetic9876543210';
+  const pemBody2 = 'Q29udGludWF0aW9uTGluZTJzeW50aGV0aWMxMjM0NTY3ODkw';
+  const fullPem = [
+    '-----BEGIN RSA PRIVATE KEY-----',
+    pemBody1,
+    pemBody2,
+    '-----END RSA PRIVATE KEY-----',
+  ].join('\n');
+  const unclosedPem = [
+    '-----BEGIN OPENSSH PRIVATE KEY-----',
+    pemBody1,
+    pemBody2,
+  ].join('\n');
+  const multilineYaml = [
+    'api_key: |',
+    '  super_secret_multiline_token_alpha_987654321',
+    '  super_secret_multiline_token_beta_123456789',
+    'normal_field: visible_ok',
+  ].join('\n');
+
+  const redactedPem = memory.redactPotentialSecrets(fullPem);
+  assert.ok(redactedPem.includes('[REDACTED:private_key]'));
+  assert.ok(!redactedPem.includes(pemBody1), 'Multi-line PEM body line 1 must be redacted');
+  assert.ok(!redactedPem.includes(pemBody2), 'Multi-line PEM body line 2 must be redacted');
+
+  const redactedUnclosed = memory.redactPotentialSecrets(unclosedPem);
+  assert.ok(redactedUnclosed.includes('[REDACTED:private_key]'));
+  assert.ok(!redactedUnclosed.includes(pemBody1), 'Truncated PEM body line 1 must be redacted');
+  assert.ok(!redactedUnclosed.includes(pemBody2), 'Truncated PEM body line 2 must be redacted');
+
+  const redactedYaml = memory.redactPotentialSecrets(multilineYaml);
+  assert.ok(redactedYaml.includes('[REDACTED:generic_secret]'));
+  assert.ok(!redactedYaml.includes('super_secret_multiline_token_alpha_987654321'));
+  assert.ok(!redactedYaml.includes('super_secret_multiline_token_beta_123456789'));
+  assert.ok(redactedYaml.includes('normal_field: visible_ok'));
+
+  // Recording observation with multi-line private key + long prefix must redact BEFORE truncation & disk write
+  const longPrefix = 'A'.repeat(180);
+  const obsRes = memory.recordObservation({
+    cwd: sb.projA,
+    sessionId: 'sec-disk-1',
+    type: 'tool-failure',
+    summary: `${longPrefix}\n${fullPem}`,
+    detail: { error: `${fullPem}\n${multilineYaml}` },
+    env: sb.env,
+  });
+  const diskRaw = fs.readFileSync(obsRes.path, 'utf8');
+  assert.ok(!diskRaw.includes(pemBody1), 'observations.jsonl must contain zero PEM body residue');
+  assert.ok(!diskRaw.includes(pemBody2), 'observations.jsonl must contain zero PEM body line 2 residue');
+  assert.ok(!diskRaw.includes('super_secret_multiline_token_alpha_987654321'), 'observations.jsonl must contain zero YAML secret residue');
+  assert.ok(diskRaw.includes('[REDACTED:private_key]'));
 });

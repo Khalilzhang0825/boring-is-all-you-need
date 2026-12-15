@@ -447,17 +447,41 @@ test('H11 Commit Quality: runGitPreCommitCheck blocks .env, secrets, debugger; a
   assert.equal(preRes.decision, 'allow');
 });
 
-test('H12 Doc Warning: warns on ad-hoc .md/.txt writes outside docs/, allows standard targets', (t) => {
+test('H12 Doc Warning: off by default in standard, warns in strict or HARNESS_DOC_WARNING=1, allows standard targets', (t) => {
   const dir = makeTempDir('harness-doc-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  const adHoc = runPreToolGuards(
+  // Default standard profile: H12 is silent (strict-only by default)
+  const adHocDefault = runPreToolGuards(
     { toolName: 'Write', cwd: dir, toolInput: { filePath: 'RANDOM_NOTES.md', content: '# notes' } },
     { state: {} }
   );
-  assert.equal(adHoc.decision, 'allow');
-  assert.equal(adHoc.warnings.length, 1);
-  assert.match(adHoc.warnings[0], /H12 Doc Warning/);
+  assert.equal(adHocDefault.decision, 'allow');
+  assert.equal(adHocDefault.warnings.length, 0, 'H12 must be off in default standard profile');
+
+  // Strict profile enables H12
+  const adHocStrict = runPreToolGuards(
+    { toolName: 'Write', cwd: dir, toolInput: { filePath: 'RANDOM_NOTES.md', content: '# notes' } },
+    { state: {}, env: { HARNESS_HOOK_PROFILE: 'strict' } }
+  );
+  assert.equal(adHocStrict.decision, 'allow');
+  assert.equal(adHocStrict.warnings.length, 1);
+  assert.match(adHocStrict.warnings[0], /H12 Doc Warning/);
+
+  // Explicit HARNESS_DOC_WARNING=1 enables H12 in standard profile
+  const adHocOptIn = runPreToolGuards(
+    { toolName: 'Write', cwd: dir, toolInput: { filePath: 'RANDOM_NOTES.md', content: '# notes' } },
+    { state: {}, env: { HARNESS_HOOK_PROFILE: 'standard', HARNESS_DOC_WARNING: '1' } }
+  );
+  assert.equal(adHocOptIn.warnings.length, 1);
+  assert.match(adHocOptIn.warnings[0], /H12 Doc Warning/);
+
+  // Respects HARNESS_HOOK_PROFILE=off even with HARNESS_DOC_WARNING=1
+  const adHocOff = runPreToolGuards(
+    { toolName: 'Write', cwd: dir, toolInput: { filePath: 'RANDOM_NOTES.md', content: '# notes' } },
+    { state: {}, env: { HARNESS_HOOK_PROFILE: 'off', HARNESS_DOC_WARNING: '1' } }
+  );
+  assert.equal(adHocOff.warnings.length, 0);
 
   const allowedTargets = [
     'README.md',
@@ -478,7 +502,7 @@ test('H12 Doc Warning: warns on ad-hoc .md/.txt writes outside docs/, allows sta
   for (const filePath of allowedTargets) {
     const res = runPreToolGuards(
       { toolName: 'Write', cwd: dir, toolInput: { filePath, content: '# ok' } },
-      { state: {} }
+      { state: {}, env: { HARNESS_HOOK_PROFILE: 'strict' } }
     );
     assert.equal(res.warnings.length, 0, `Unexpected H12 warning for: ${filePath}`);
   }
@@ -550,7 +574,7 @@ test('H13/H14/H15 PostToolUse & Stop: read tracking, syntax check, formatter, ts
   const binDir = path.join(tsProj, 'node_modules', '.bin');
   fs.mkdirSync(binDir, { recursive: true });
 
-  const prettierJs = 'const fs=require("fs");const f=process.argv[process.argv.length-1];fs.appendFileSync(f,"// formatted\\n");\n';
+  const prettierJs = 'const fs=require("fs");const f=process.argv[process.argv.length-1];if(process.argv.includes("--check")){console.log(f);process.exit(1);}if(process.argv.includes("--write")){fs.appendFileSync(f,"// formatted\\n");}\n';
   const tscJs = 'console.log("src/index.ts(1,7): error TS2322: Type string is not assignable to number.");process.exit(2);\n';
   if (process.platform === 'win32') {
     fs.writeFileSync(path.join(binDir, 'prettier-mock.js'), prettierJs, 'utf8');
@@ -563,9 +587,19 @@ test('H13/H14/H15 PostToolUse & Stop: read tracking, syntax check, formatter, ts
   }
 
   const tsFile = writeTmpFile(tsProj, 'src/index.ts', 'const n: number = "bad";\n');
+  const beforeContent = fs.readFileSync(tsFile, 'utf8');
+  // Default standard profile: H13 runs tsc --noEmit check-only and does NOT silently rewrite files
   const tsStop = runStopGuards({ cwd: tsProj, stopIteration: 1 }, { state: { editedFiles: [tsFile] } });
   assert.equal(tsStop.decision, 'block');
   assert.match(tsStop.reason, /TS2322/);
+  assert.equal(fs.readFileSync(tsFile, 'utf8'), beforeContent, 'Default H13 must not silently rewrite files');
+
+  // Explicit HARNESS_AUTO_FORMAT=1 opts into formatting writeback
+  const tsStopFormat = runStopGuards(
+    { cwd: tsProj, stopIteration: 1 },
+    { state: { editedFiles: [tsFile] }, env: { HARNESS_AUTO_FORMAT: '1' } }
+  );
+  assert.equal(tsStopFormat.decision, 'block');
   assert.match(fs.readFileSync(tsFile, 'utf8'), /\/\/ formatted/);
 });
 
@@ -895,7 +929,7 @@ test('H09/H10/H12 & apply_patch: subshell/wrapper bypasses and multi-file patch 
   assert.equal(h08Res.decision, 'block');
   assert.equal(h08Res.ruleId, 'H08');
 
-  // apply_patch adding ad-hoc .md warns via H12 and PostToolUse tracks editedFiles + H15
+  // apply_patch adding ad-hoc .md warns via H12 in strict mode (quiet in standard) and PostToolUse tracks editedFiles + H15
   const addPatch = [
     '*** Begin Patch',
     '*** Add File: RANDOM_NOTES.md',
@@ -904,9 +938,16 @@ test('H09/H10/H12 & apply_patch: subshell/wrapper bypasses and multi-file patch 
     '+try { run(); } catch (e) {}',
     '*** End Patch',
   ].join('\n');
-  const h12Res = runPreToolGuards(
+  const h12StandardRes = runPreToolGuards(
     { toolName: 'apply_patch', cwd: dir, toolInput: { patch: addPatch } },
     { state: {} }
+  );
+  assert.equal(h12StandardRes.decision, 'allow');
+  assert.equal(h12StandardRes.warnings.length, 0);
+
+  const h12Res = runPreToolGuards(
+    { toolName: 'apply_patch', cwd: dir, toolInput: { patch: addPatch } },
+    { state: {}, env: { HARNESS_HOOK_PROFILE: 'strict' } }
   );
   assert.equal(h12Res.decision, 'allow');
   assert.equal(h12Res.ruleId, 'H12');

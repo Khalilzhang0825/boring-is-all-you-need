@@ -64,12 +64,21 @@ function isAllowedDocTarget(resolvedPath, cwd) {
   return false;
 }
 
+function isDocWarningOptIn(env = process.env) {
+  const raw = String((env && env.HARNESS_DOC_WARNING) || '').trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'on';
+}
+
 /**
  * H12 Doc Warning: warn when creating ad-hoc .md/.txt files outside standard docs locations.
+ * Strict-only by default; can be explicitly enabled via HARNESS_DOC_WARNING=1.
  */
 function checkDocWarning(event, options = {}) {
   const env = options.env || process.env;
-  if (!isGuardEnabled('H12', 'pre:doc-warning', { ...options, env })) {
+  const guardOpts = isDocWarningOptIn(env)
+    ? { ...options, env, profiles: ['minimal', 'standard', 'strict'] }
+    : { ...options, env };
+  if (!isGuardEnabled('H12', 'pre:doc-warning', guardOpts)) {
     return allowResult();
   }
 

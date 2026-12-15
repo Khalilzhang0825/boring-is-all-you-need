@@ -32,10 +32,10 @@ Commands:
   rollback [--home <dir>] [--json]
   doctor [--home <dir>] [--targets claude,antigravity,codex,pi|all] [--rules en|zh-CN|<path>] [--json]
   hud    [--home <dir>] [--targets claude,antigravity,codex,pi|all] [--rules en|zh-CN|<path>] [--json]
-  evolve <observe|propose|list|diff|eval|promote|reject|rollback> [options]
+  evolve <observe|propose|list|diff|eval|review|promote|reject|rollback> [options]
   skills dedupe [--home <dir>] [--apply] [--force] [--json]
   git-pre-commit
-  memory <init|save|search|read|handoff|ack|doctor|instincts|promote|prune> [options]
+  memory <init|remember|forget|ignore|rollback|snapshots|promotions|explain|distill|import|save|search|read|handoff|ack|doctor|instincts|promote|prune> [options]
 
 Global Options:
   --home <dir>       Override target home & default HARNESS_DATA_DIR (sandbox safe)
@@ -53,6 +53,15 @@ Global Options:
  * @param {string[]} argv
  * @returns {{ cmd: string, positionals: string[], opts: Record<string, string | boolean> }}
  */
+function parseBooleanFlag(value, defaultValue = false) {
+  if (value === undefined || value === null) return defaultValue;
+  if (typeof value === 'boolean') return value;
+  const norm = String(value).trim().toLowerCase();
+  if (norm === '' || norm === 'true' || norm === '1' || norm === 'yes' || norm === 'on') return true;
+  if (norm === 'false' || norm === '0' || norm === 'no' || norm === 'off') return false;
+  return Boolean(value);
+}
+
 function parseArgs(argv) {
   const opts = {};
   const positionals = [];
@@ -80,6 +89,12 @@ function parseArgs(argv) {
     '--min-count',
     '--status',
     '--reason',
+    '--category',
+    '--project',
+    '--query',
+    '--file',
+    '--source',
+    '--path',
   ]);
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -125,17 +140,205 @@ function handleMemoryCommand(positionals, opts, env) {
   const cwd = process.cwd();
 
   if (!sub) {
-    throw new Error('Missing memory subcommand: init|save|search|read|handoff|ack|doctor|instincts|promote|prune');
+    throw new Error('Missing memory subcommand: init|remember|forget|ignore|rollback|snapshots|promotions|explain|distill|import|save|search|read|handoff|ack|doctor|instincts|promote|prune');
   }
 
   if (sub === 'init') {
-    const dataDir = memory.resolveDataDir(env);
-    for (const subDir of ['sessions', 'vault', 'instincts', 'runtime']) {
-      fs.mkdirSync(path.join(dataDir, subDir), { recursive: true });
-    }
+    const initialized = memory.initTwoTierStorage({ cwd, env });
+    const dataDir = initialized.dataDir;
     const doctorRes = memory.vaultDoctor({ cwd, env });
-    console.log(opts.json ? JSON.stringify({ dataDir, doctor: doctorRes }, null, 2) : `Initialized harness memory at ${dataDir} (ok=${doctorRes.ok})`);
+    let coldStart = null;
+    if (opts['cold-start'] || opts.bootstrap) {
+      coldStart = opts.apply
+        ? memory.applyColdStartActivityMap({ env })
+        : memory.previewColdStartActivityMap({ env });
+    }
+    if (opts.json) {
+      console.log(JSON.stringify({ dataDir, initialized, coldStart, doctor: doctorRes }, null, 2));
+    } else {
+      console.log(`Initialized harness memory at ${dataDir} (ok=${doctorRes.ok})`);
+      if (coldStart) {
+        console.log(`Cold-Start Activity Map (${coldStart.applied ? 'APPLIED' : 'DRY-RUN preview — re-run with --apply to write'}):`);
+        console.log(`  Included (${coldStart.included.length}): ${coldStart.included.map((r) => r.projectName).join(', ') || 'none'}`);
+        console.log(`  Excluded Private (${coldStart.excluded.length}): ${coldStart.excluded.map((r) => `${r.projectName} (${r.reason})`).join(', ') || 'none'}`);
+      }
+    }
     if (!doctorRes.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (sub === 'remember') {
+    const textPos = positionals.slice(1).join(' ').trim();
+    const title = String(opts.title || '').trim();
+    const body = String(opts.body || textPos).trim();
+    if (!body) {
+      throw new Error('memory remember requires <text> or --body <text>');
+    }
+    const rawScope = typeof opts.scope === 'string' ? opts.scope : 'auto';
+    const scope = rawScope === 'global' ? 'user' : rawScope;
+    const tags = typeof opts.tags === 'string'
+      ? opts.tags.split(',').map((t) => t.trim()).filter(Boolean)
+      : [];
+    const saved = memory.rememberMemory(
+      {
+        title,
+        body,
+        scope,
+        category: typeof opts.category === 'string' ? opts.category : undefined,
+        kind: typeof opts.kind === 'string' ? opts.kind : undefined,
+        tags,
+        sourceHost: typeof opts.host === 'string' ? opts.host : 'cli',
+        pinned: parseBooleanFlag(opts.pin, true),
+      },
+      { cwd, env }
+    );
+    if (opts.json) {
+      console.log(JSON.stringify(saved, null, 2));
+    } else {
+      console.log(`Remembered [${saved.scope}${saved.pinned ? '/pinned' : ''}] ${saved.id}: ${saved.title}`);
+    }
+    return;
+  }
+
+  if (sub === 'forget' || sub === 'archive') {
+    const target = positionals.slice(1).join(' ').trim();
+    if (!target) {
+      throw new Error(`memory ${sub} requires <id|query>`);
+    }
+    const rawScope = typeof opts.scope === 'string' ? opts.scope : 'all';
+    const scope = rawScope === 'global' ? 'user' : rawScope;
+    const res = memory.forgetMemory(target, {
+      cwd,
+      scope,
+      deleteFile: Boolean(opts.delete),
+      reason: typeof opts.reason === 'string' ? opts.reason : 'Forgotten via CLI',
+      env,
+    });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    if (!res.ok) {
+      throw new Error(res.error || `Failed to forget "${target}"`);
+    }
+    console.log(`Archived ${res.archivedCount} memory entr${res.archivedCount === 1 ? 'y' : 'ies'}: ${res.forgottenIds.join(', ')}`);
+    return;
+  }
+
+  if (sub === 'ignore') {
+    if (opts.list) {
+      const listed = memory.listPrivateWorkspaces({ env });
+      if (opts.json) {
+        console.log(JSON.stringify(listed, null, 2));
+      } else if (listed.workspaces.length === 0) {
+        console.log('No Private Workspaces configured.');
+      } else {
+        for (const ws of listed.workspaces) {
+          console.log(`- ${ws.projectName} (${ws.projectHash}): ${ws.projectRoot}${ws.reason ? ` — ${ws.reason}` : ''}`);
+        }
+      }
+      return;
+    }
+    const targetPath = positionals[1] ? path.resolve(cwd, positionals[1]) : cwd;
+    if (opts.remove) {
+      const res = memory.removePrivateWorkspace(targetPath, { env });
+      console.log(opts.json ? JSON.stringify(res, null, 2) : `Removed Private Workspace entries: ${res.removed}`);
+      return;
+    }
+    const res = memory.addPrivateWorkspace(targetPath, {
+      env,
+      reason: typeof opts.reason === 'string' ? opts.reason : 'Marked Private Workspace via CLI',
+    });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(`Marked Private Workspace (local config only): ${res.workspace.projectName} (${res.workspace.projectHash})`);
+    }
+    return;
+  }
+
+  if (sub === 'rollback') {
+    const snapshotId = positionals[1] || 'latest';
+    const hasExplicitScope = typeof opts.scope === 'string' && opts.scope.trim().length > 0;
+    let resolvedScope = hasExplicitScope ? opts.scope.trim().toLowerCase() : 'all';
+    if (resolvedScope === 'global') resolvedScope = 'user';
+
+    let res;
+    if (hasExplicitScope) {
+      res = memory.rollbackMemorySnapshot(snapshotId, { scope: resolvedScope, cwd, env });
+    } else if (snapshotId === 'latest') {
+      res = memory.rollbackPreWriteSnapshot('latest', { scope: 'all', cwd, env });
+    } else {
+      let matchedScope = null;
+      for (const candidateScope of ['all', 'user', 'project']) {
+        const candidates = memory.listMemorySnapshots({ scope: candidateScope, cwd, env });
+        if (candidates.some((s) => s.snapshotId === snapshotId || s.snapshotId.startsWith(snapshotId))) {
+          matchedScope = candidateScope;
+          break;
+        }
+      }
+      if (matchedScope) {
+        resolvedScope = matchedScope;
+        res = memory.rollbackPreWriteSnapshot(snapshotId, { scope: matchedScope, cwd, env });
+      } else {
+        res = { ok: false, error: `Snapshot not found across scopes (all, user, project): ${snapshotId}` };
+      }
+    }
+
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    if (!res.ok) {
+      throw new Error(res.error || `Failed to rollback memory snapshot "${snapshotId}"`);
+    }
+    const restoredCount = Array.isArray(res.restoredFiles) ? res.restoredFiles.length : (res.restoredFiles || 0);
+    const removedCount = Array.isArray(res.removedFiles) ? res.removedFiles.length : (res.removedFiles || 0);
+    console.log(`Rolled back ${res.scope || resolvedScope} memory to snapshot ${res.snapshotId} (restored=${restoredCount}, removed=${removedCount})`);
+    return;
+  }
+
+  if (sub === 'snapshots') {
+    const hasExplicitScope = typeof opts.scope === 'string' && opts.scope.trim().length > 0;
+    let scopeLabel = 'all, user, project';
+    let list;
+    if (hasExplicitScope) {
+      const rawScope = opts.scope.trim().toLowerCase();
+      const scope = rawScope === 'global' ? 'user' : rawScope;
+      scopeLabel = scope;
+      list = memory.listMemorySnapshots({ scope, cwd, env });
+    } else {
+      list = [
+        ...memory.listMemorySnapshots({ scope: 'all', cwd, env }),
+        ...memory.listMemorySnapshots({ scope: 'user', cwd, env }),
+        ...memory.listMemorySnapshots({ scope: 'project', cwd, env }),
+      ].sort((a, b) => String(b.createdAt || b.snapshotId).localeCompare(String(a.createdAt || a.snapshotId)));
+    }
+    if (opts.json) {
+      console.log(JSON.stringify(list, null, 2));
+    } else if (list.length === 0) {
+      console.log(`No memory snapshots found for scope "${scopeLabel}".`);
+    } else {
+      for (const s of list) {
+        console.log(`- ${s.snapshotId} [${s.scope}] files=${s.fileCount} reason=${s.reason || 'n/a'} at=${s.createdAt}`);
+      }
+    }
+    return;
+  }
+
+  if (sub === 'promotions') {
+    const list = memory.detectPromotionCandidates({ env });
+    if (opts.json) {
+      console.log(JSON.stringify(list, null, 2));
+    } else if (list.length === 0) {
+      console.log('No cross-project promotion candidates found.');
+    } else {
+      for (const c of list) {
+        console.log(`- [${c.count} projects] ${c.title} -> suggestedScope=${c.suggestedScope}`);
+      }
+    }
     return;
   }
 
@@ -170,7 +373,7 @@ function handleMemoryCommand(positionals, opts, env) {
   }
 
   if (sub === 'search') {
-    const query = positionals.slice(1).join(' ');
+    const query = positionals.slice(1).join(' ').trim();
     const rawScope = typeof opts.scope === 'string' ? opts.scope : 'all';
     const scope = rawScope === 'global' ? 'user' : rawScope;
     let limit = 20;
@@ -180,26 +383,141 @@ function handleMemoryCommand(positionals, opts, env) {
         throw new Error(`Invalid --limit value: ${opts.limit}`);
       }
     }
-    const results = memory.vaultSearch(query, {
+    if (!query) {
+      const results = opts.all || opts.project
+        ? memory.queryCrossProjectMemory('', {
+            cwd,
+            project: typeof opts.project === 'string' ? opts.project : '',
+            all: Boolean(opts.all),
+            limit,
+            env,
+          })
+        : memory.listMemoryEntries({
+            cwd,
+            scope,
+            kind: typeof opts.kind === 'string' ? opts.kind : '',
+            env,
+          }).slice(0, limit);
+      console.log(JSON.stringify(results, null, 2));
+      return;
+    }
+    const recalled = memory.recall(query, {
       cwd,
       scope,
       targetHost: typeof opts.target === 'string' ? opts.target : '',
       kind: typeof opts.kind === 'string' ? opts.kind : '',
-      limit,
+      includeAllProjects: Boolean(opts.all),
+      projectFilter: typeof opts.project === 'string' ? opts.project : '',
+      maxItems: limit,
+      maxTokens: 100000,
+      minScore: 0.01,
+      recordReceipt: false,
+      persistIndex: !opts.all && !opts.project && scope === 'project',
       env,
     });
-    console.log(JSON.stringify(results, null, 2));
+    console.log(JSON.stringify(recalled.emitted, null, 2));
+    return;
+  }
+
+  if (sub === 'explain') {
+    const query = typeof opts.query === 'string' ? opts.query : positionals.slice(1).join(' ').trim();
+    const useLast = Boolean(opts.last) || !query;
+    let limit = 5;
+    if (opts.limit !== undefined) {
+      limit = Number(opts.limit);
+      if (!Number.isFinite(limit) || limit <= 0) {
+        throw new Error(`Invalid --limit value: ${opts.limit}`);
+      }
+    }
+    const res = memory.explainRecall(
+      {
+        last: useLast,
+        query,
+        scope: typeof opts.scope === 'string' ? opts.scope : 'project',
+        includeAllProjects: Boolean(opts.all),
+        limit,
+      },
+      { cwd, env }
+    );
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    if (res.mode === 'last') {
+      if (!res.receipt) {
+        console.log('No Recall Receipts recorded yet for this project.');
+        return;
+      }
+      const r = res.receipt;
+      console.log(`Latest Recall Receipt (${r.receiptId} | ${r.hookEvent} | ${r.timestamp}):`);
+      console.log(`  Query: ${r.query}`);
+      console.log(`  Selected: ${r.selected.length} | Emitted: ${r.emitted.length} | Omitted: ${r.omitted.length} | Tokens: ${r.budget.usedTokens}/${r.budget.maxTokens}`);
+      for (const item of r.emitted) {
+        console.log(`  + [emitted] [mem:${item.id}] (${item.scope}, score=${item.score}) ${item.title}`);
+      }
+      for (const item of r.omitted) {
+        console.log(`  - [omitted:${item.reason || 'trimmed'}] [mem:${item.id}] (${item.scope}, score=${item.score}) ${item.title}`);
+      }
+      return;
+    }
+    console.log(`Explain Recall for "${res.query}": selected=${res.selected.length}, emitted=${res.emitted.length}, omitted=${res.omitted.length}`);
+    for (const item of res.emitted) {
+      console.log(`  + [mem:${item.id}] score=${item.score} (bm25=${item.bm25Raw}, path=${item.pathBoost}, trust=${item.trustWeight}, decay=${item.timeDecay}) ${item.title}`);
+    }
+    return;
+  }
+
+  if (sub === 'distill') {
+    const applyFile = typeof opts.apply === 'string'
+      ? opts.apply
+      : (typeof opts.file === 'string' ? opts.file : (opts.apply ? positionals[1] : ''));
+    if (opts.apply || opts.file) {
+      if (!applyFile) {
+        throw new Error('memory distill --apply requires a JSON payload file path');
+      }
+      const rawJson = fs.readFileSync(path.resolve(cwd, applyFile), 'utf8');
+      const payload = JSON.parse(rawJson);
+      const res = memory.applyDistillationOutput(payload, {
+        cwd,
+        source: typeof opts.host === 'string' ? opts.host : 'host-agent',
+        dryRun: Boolean(opts['dry-run']),
+        env,
+      });
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else if (!res.ok) {
+        console.log(`Distillation rejected: ${(res.errors || []).join('; ')}`);
+      } else if (res.dryRun) {
+        console.log(`Distillation dry-run valid: digests=${res.planned.digests}, user=${res.planned.userMemories}, project=${res.planned.projectMemories}, rsiCandidates=${res.planned.rsiCandidates || 0}`);
+      } else {
+        const rsiCount = Array.isArray(res.applied.rsiCandidates) ? res.applied.rsiCandidates.length : 0;
+        console.log(`Distillation applied (digests=${res.applied.digests.length}, user=${res.applied.userMemories.length}, project=${res.applied.projectMemories.length}, rsiCandidates=${rsiCount}, pendingSessions=${res.pendingSessions})`);
+      }
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+
+    const pack = memory.packageDistillationInput({ cwd, env });
+    if (opts.json || opts.pack) {
+      console.log(JSON.stringify(pack, null, 2));
+    } else {
+      console.log(`Distillation Pack (pendingSessions=${pack.pendingSessions}, observations=${pack.observations.length}, pinned=${pack.pinnedMemories.length})`);
+    }
     return;
   }
 
   if (sub === 'read') {
     const id = positionals[1];
     if (!id) throw new Error('memory read requires <id>');
-    const doc = memory.vaultRead(id, { cwd, env });
+    const doc = memory.readMemoryEntry(id, { cwd, env }) || memory.vaultRead(id, { cwd, env });
     if (!doc) {
-      throw new Error(`Vault entry not found: ${id}`);
+      throw new Error(`Memory entry not found: ${id}`);
     }
-    console.log(typeof doc === 'string' ? doc : JSON.stringify(doc, null, 2));
+    if (opts.json) {
+      console.log(JSON.stringify(doc, null, 2));
+    } else {
+      console.log(typeof doc === 'string' ? doc : JSON.stringify(doc, null, 2));
+    }
     return;
   }
 
@@ -263,6 +581,13 @@ function handleMemoryCommand(positionals, opts, env) {
     if (!id) throw new Error('memory promote requires <id>');
     const res = memory.promoteInstinct(id, { cwd, env });
     console.log(JSON.stringify(res, null, 2));
+    if (!res.promoted) {
+      const reasons = Array.isArray(res.reasons) && res.reasons.length > 0
+        ? res.reasons.join('; ')
+        : 'Blocked by Governed RSI Eval-Gate';
+      console.error(`Blocked promotion of "${id}": ${reasons}`);
+      process.exitCode = 1;
+    }
     return;
   }
 
@@ -276,6 +601,29 @@ function handleMemoryCommand(positionals, opts, env) {
     }
     const res = memory.pruneInstincts({ maxAgeDays, cwd, env });
     console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (sub === 'import') {
+    const from = String(opts.from || 'codex').trim().toLowerCase();
+    if (from !== 'codex') {
+      throw new Error(`Unsupported memory import source "${from}": currently supported: codex`);
+    }
+    const sourceDir = typeof opts.source === 'string'
+      ? opts.source
+      : (typeof opts.path === 'string' ? opts.path : (positionals[1] || undefined));
+    const res = memory.importCodexMemory({ sourceDir, cwd, env });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    if (res.missingSource) {
+      console.log(`Codex memory source not found at ${res.sourceDir} (added=0, skipped=0, redacted=0).`);
+      return;
+    }
+    console.log(
+      `Imported Codex memory from ${res.sourceDir}: added=${res.added}, skipped=${res.skipped}, redacted=${res.redacted}, pinnedPreserved=${res.pinnedPreserved}, snapshot=${res.snapshotId || 'none'}`
+    );
     return;
   }
 
@@ -294,7 +642,7 @@ function handleEvolveCommand(positionals, opts, env) {
   const cwd = process.cwd();
 
   if (!sub) {
-    throw new Error('Missing evolve subcommand: observe|propose|list|diff|eval|promote|reject|rollback');
+    throw new Error('Missing evolve subcommand: observe|propose|list|diff|eval|review|promote|reject|rollback');
   }
 
   if (sub === 'observe') {
@@ -318,7 +666,10 @@ function handleEvolveCommand(positionals, opts, env) {
     if (typeof opts.tokens === 'string' && opts.tokens) {
       detail.routeTokens = opts.tokens.split(',').map((s) => s.trim()).filter(Boolean);
     }
-    const res = evolve.observePattern({ cwd, sessionId: 'cli', type, summary, detail, env });
+    const sessionId = typeof opts.session === 'string' && opts.session.trim()
+      ? opts.session.trim()
+      : `cli-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+    const res = evolve.observePattern({ cwd, sessionId, type, summary, detail, env });
     if (opts.json) {
       console.log(JSON.stringify(res, null, 2));
     } else {
@@ -401,6 +752,48 @@ function handleEvolveCommand(positionals, opts, env) {
       }
     }
     if (!gate.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (sub === 'review') {
+    const id = positionals[1] || '';
+    const action = (opts.approve || opts.promote)
+      ? 'approve'
+      : (opts.reject ? 'reject' : 'inspect');
+    const reason = typeof opts.reason === 'string' ? opts.reason : 'Rejected during review';
+    const res = evolve.reviewProposal(id, { cwd, repoRoot: REPO_ROOT, action, reason, env });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    if (!res.proposal) {
+      console.log('No pending proposals to review.');
+      return;
+    }
+    console.log(res.diff);
+    console.log('');
+    console.log(`Eval-Gate: ${res.gate.ok ? 'PASS' : 'BLOCK'} (${res.gate.passed}/${res.gate.total}, ${res.gate.passRate}%)`);
+    for (const c of res.gate.checks) {
+      console.log(`  [${c.ok ? 'PASS' : 'FAIL'}] ${c.name}: ${c.detail}`);
+    }
+    if (action === 'approve') {
+      if (res.result && res.result.promoted) {
+        console.log(`\nApproved & promoted ${res.proposal.id} -> ${res.result.appliedTarget || 'active'}`);
+      } else {
+        console.log(`\nBLOCKED promotion of ${res.proposal.id}:`);
+        for (const r of (res.gate && res.gate.reasons) || []) {
+          console.log(`  - ${r}`);
+        }
+        process.exitCode = 1;
+      }
+    } else if (action === 'reject') {
+      console.log(`\nRejected ${res.proposal.id}: ${reason}`);
+    } else {
+      console.log('\nActions:');
+      console.log(`  Approve: harness evolve review ${res.proposal.id} --approve`);
+      console.log(`  Reject:  harness evolve review ${res.proposal.id} --reject --reason "<reason>"`);
+    }
     return;
   }
 
@@ -677,6 +1070,11 @@ function buildHudReport({ paths, targets, cwd, rulesOpt = '' }) {
   const identity = memory.resolveProjectIdentity(cwd);
   const instincts = memory.listInstincts({ cwd, scope: 'all', env });
   const vaultEntries = memory.vaultSearch('', { cwd, scope: 'all', limit: 100000, env });
+  const projectMemoryEntries = memory.listMemoryEntries({ cwd, scope: 'project', status: 'active', env });
+  const userMemoryEntries = memory.listMemoryEntries({ cwd, scope: 'user', status: 'active', env });
+  const activityMapEntries = memory.loadActivityMap({ env });
+  const recentRecallReceipts = memory.readRecallReceipts({ cwd, limit: 5, env });
+  const distillStatus = memory.getDistillStatus({ env });
   const runtime = readRuntimeTelemetry(dataDir, tryParseJson, warnings);
   const obsPath = path.join(dataDir, 'instincts', 'projects', identity.projectHash, 'observations.jsonl');
   const observations = readRecentObservations(obsPath, tryParseJson, warnings);
@@ -684,6 +1082,9 @@ function buildHudReport({ paths, targets, cwd, rulesOpt = '' }) {
   const latestSnapshot = readLatestSessionSnapshot(sessionsDir);
   const inventory = buildHookInventory(env);
   const evolve = require(path.join(REPO_ROOT, 'core', 'evolve')).getEvolveSummary({ cwd, env });
+  const worker = typeof memory.getDistillWorkerStatus === 'function'
+    ? memory.getDistillWorkerStatus({ env })
+    : null;
 
   const doctorPassed = doctor.checks.filter((c) => c.ok).length;
   const dupCheck = doctor.checks.find((c) => c.name === 'cross-host-skill-duplicates');
@@ -722,12 +1123,20 @@ function buildHudReport({ paths, targets, cwd, rulesOpt = '' }) {
       vaultCount: vaultEntries.length,
       pendingHandoffsCount: vaultEntries.filter((entry) => entry.kind === 'handoff' && entry.status === 'pending').length,
       vaultPaths,
+      projectMemoryCount: projectMemoryEntries.length,
+      userMemoryCount: userMemoryEntries.length,
+      pinnedMemoryCount: [...projectMemoryEntries, ...userMemoryEntries].filter((e) => e.pinned).length,
+      activityMapCount: activityMapEntries.length,
+      pendingDistillSessions: distillStatus.pendingSessions,
+      lastDistilledAt: distillStatus.lastDistilledAt,
+      recentRecallReceipts,
       observationsCount: observations.count,
       recentObservations: observations.recent,
       latestSnapshot,
     },
     inventory,
     evolve,
+    worker,
     warnings,
   };
 }
@@ -760,8 +1169,14 @@ function printHudHuman(hud) {
     console.log(`Runtime: active=0/${hud.runtime.totalSessions} | latest=none`);
   }
   console.log(
-    `Memory: instincts=${hud.memory.instinctsCount} (project=${hud.memory.projectInstinctsCount}, global=${hud.memory.globalInstinctsCount}) | vault=${hud.memory.vaultCount} (pendingHandoffs=${hud.memory.pendingHandoffsCount}) | observations=${hud.memory.observationsCount}`
+    `Memory: Project Memory=${hud.memory.projectMemoryCount ?? 0} | User Memory=${hud.memory.userMemoryCount ?? 0} (pinned=${hud.memory.pinnedMemoryCount ?? 0}, activityMap=${hud.memory.activityMapCount ?? 0}, pendingDistill=${hud.memory.pendingDistillSessions ?? 0}) | instincts=${hud.memory.instinctsCount} (project=${hud.memory.projectInstinctsCount}, global=${hud.memory.globalInstinctsCount}) | vault=${hud.memory.vaultCount} (pendingHandoffs=${hud.memory.pendingHandoffsCount}) | observations=${hud.memory.observationsCount}`
   );
+  if (Array.isArray(hud.memory.recentRecallReceipts) && hud.memory.recentRecallReceipts.length > 0) {
+    console.log(`Recent Recall Receipts (${hud.memory.recentRecallReceipts.length}):`);
+    for (const r of hud.memory.recentRecallReceipts.slice(0, 3)) {
+      console.log(`  - [${r.hookEvent}] emitted=${r.emitted.length}/${r.selected.length} omitted=${r.omitted.length} tokens=${r.budget?.usedTokens ?? 0}/${r.budget?.maxTokens ?? 0} query="${r.query}"`);
+    }
+  }
   if (snap.exists) {
     console.log(
       `Snapshot: present (count=${snap.snapshotCount}, session=${snap.sessionId || 'n/a'}, trigger=${snap.trigger || 'n/a'}, model=${snap.model || 'n/a'}, tokens=${snap.contextTokens || 'n/a'})`
@@ -787,6 +1202,13 @@ function printHudHuman(hud) {
       : 'n/a';
     console.log(
       `Evolve (RSI): obs=${ev.totalObservations} | highRiskBlocks=${ev.highRiskBlocks} | proposals(pending=${ev.proposals.pending}, promoted=${ev.proposals.promoted}, rejected=${ev.proposals.rejected}) | latestEval=${evalStr}`
+    );
+  }
+  if (hud.worker) {
+    const w = hud.worker;
+    const errPart = w.lastError ? ` | lastError=${w.lastError}` : '';
+    console.log(
+      `Worker: enabled=${w.enabled} | driver=${w.driver} | status=${w.status} | lastRun=${w.lastRunAt || 'never'} | failures=${w.consecutiveFailures}/${w.maxRetries}${errPart}`
     );
   }
   if (hud.warnings.length > 0) {

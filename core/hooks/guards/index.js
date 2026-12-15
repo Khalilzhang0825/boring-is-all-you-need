@@ -1,9 +1,7 @@
 'use strict';
 
-const fs = require('node:fs');
-const path = require('node:path');
 const { allowResult, blockResult, extractToolInput } = require('./utils');
-const { resolveDataDir, tryParseJson } = require('../../memory/paths');
+const { loadEffectiveOverrides } = require('../../evolve/proposals');
 const { scanSilentFailures } = require('./silent-failure-detector');
 const { checkConfigProtection } = require('./config-protection');
 const { checkBlockNoVerify } = require('./block-no-verify');
@@ -21,18 +19,14 @@ function checkEvolveGuardOverrides(event = {}, opts = {}) {
   if (env && env.HARNESS_EVOLVE_OVERRIDES === 'off') {
     return allowResult();
   }
-  const overridesPath = path.join(resolveDataDir(env), 'evolve', 'overrides.json');
-  if (!fs.existsSync(overridesPath)) {
-    return allowResult();
-  }
-  const parsed = tryParseJson(fs.readFileSync(overridesPath, 'utf8'));
-  if (!parsed.ok || !parsed.value || !Array.isArray(parsed.value.guardRules) || parsed.value.guardRules.length === 0) {
+  const { cwd, toolName, command, filePath } = extractToolInput(event);
+  const effective = loadEffectiveOverrides({ cwd, env });
+  if (!effective.guardRules || effective.guardRules.length === 0) {
     return allowResult();
   }
 
-  const { toolName, command, filePath } = extractToolInput(event);
   const warnings = [];
-  for (const rule of parsed.value.guardRules) {
+  for (const rule of effective.guardRules) {
     if (!rule || !rule.pattern) continue;
     const matchType = rule.matchType === 'file' ? 'file' : 'bash';
     const target = matchType === 'file' ? String(filePath || '') : (toolName === 'Bash' ? String(command || '') : '');

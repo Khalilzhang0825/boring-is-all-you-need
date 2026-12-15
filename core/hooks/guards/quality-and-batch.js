@@ -204,17 +204,43 @@ function findLocalNodeBin(startDir, binName) {
   return findNearestUpward(startDir, path.join('node_modules', '.bin', file));
 }
 
-function tryExecQuiet(cmd, args, cwd, timeoutMs) {
+function resolveWin32Command(cmd, childEnv) {
+  const raw = String(cmd || '');
+  if (process.platform !== 'win32' || !raw || /[\\/]/.test(raw) || /\.(exe|cmd|bat|com)$/i.test(raw)) {
+    return raw;
+  }
+  const pathEntries = [];
+  for (const [k, v] of Object.entries(childEnv || {})) {
+    if (k.toLowerCase() === 'path' && v) {
+      pathEntries.push(...String(v).split(path.delimiter).filter(Boolean));
+    }
+  }
+  const exts = ['.exe', '.cmd', '.bat'];
+  for (const dir of pathEntries) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, `${raw}${ext}`);
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return raw;
+}
+
+function tryExecQuiet(cmd, args, cwd, timeoutMs, env = process.env) {
   try {
-    const useCmdShell = process.platform === 'win32' && /\.cmd$/i.test(String(cmd));
-    execFileSync(cmd, args, {
+    const childEnv = env && (env.PATH || env.Path) ? env : { ...process.env, ...(env || {}) };
+    const resolvedCmd = resolveWin32Command(cmd, childEnv);
+    const useCmdShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(String(resolvedCmd));
+    const stdout = execFileSync(resolvedCmd, args, {
       cwd,
+      env: childEnv,
       timeout: timeoutMs,
       shell: useCmdShell,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    return { ok: true, output: '' };
+    return { ok: true, output: String(stdout || '').trim() };
   } catch (err) {
     if (err && (err.code === 'ENOENT' || err.code === 'ETIMEDOUT' || err.killed)) {
       return { ok: true, skipped: true, output: '' };
@@ -226,34 +252,91 @@ function tryExecQuiet(cmd, args, cwd, timeoutMs) {
   }
 }
 
-function runProjectFormatter(filePath) {
+function isAutoFormatEnabled(env = process.env) {
+  const raw = String((env && env.HARNESS_AUTO_FORMAT) || '').trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'on' || raw === 'write';
+}
+
+function runProjectFormatter(filePath, env = process.env) {
   const ext = path.extname(filePath).toLowerCase();
   const dir = path.dirname(filePath);
 
   if (JS_FORMAT_EXTS.has(ext)) {
     const biome = findLocalNodeBin(dir, 'biome');
     if (biome) {
-      tryExecQuiet(biome.path, ['format', '--write', filePath], biome.dir, 15000);
+      tryExecQuiet(biome.path, ['format', '--write', filePath], biome.dir, 15000, env);
       return;
     }
     const prettier = findLocalNodeBin(dir, 'prettier');
     if (prettier) {
-      tryExecQuiet(prettier.path, ['--write', filePath], prettier.dir, 15000);
+      tryExecQuiet(prettier.path, ['--write', filePath], prettier.dir, 15000, env);
     }
     return;
   }
 
   if (ext === '.go') {
-    tryExecQuiet('gofmt', ['-w', filePath], dir, 15000);
+    tryExecQuiet('gofmt', ['-w', filePath], dir, 15000, env);
     return;
   }
 
   if (ext === '.py') {
-    tryExecQuiet('ruff', ['format', filePath], dir, 15000);
+    const ruffRes = tryExecQuiet('ruff', ['format', filePath], dir, 15000, env);
+    if (ruffRes.skipped) {
+      tryExecQuiet('black', [filePath], dir, 15000, env);
+    }
   }
 }
 
-function runTypecheckBatch(tsFiles, cwd, blockingIssues) {
+function checkProjectFormatting(filePath, cwd, env = process.env) {
+  const ext = path.extname(filePath).toLowerCase();
+  const dir = path.dirname(filePath);
+  const displayPath = (path.relative(cwd, filePath) || filePath).replace(/\\/g, '/');
+
+  if (JS_FORMAT_EXTS.has(ext)) {
+    const biome = findLocalNodeBin(dir, 'biome');
+    if (biome) {
+      const res = tryExecQuiet(biome.path, ['format', filePath], biome.dir, 15000, env);
+      if (!res.ok) {
+        return `[H13/format] ${displayPath} needs formatting (biome format). Run formatter or set HARNESS_AUTO_FORMAT=1.`;
+      }
+      return '';
+    }
+    const prettier = findLocalNodeBin(dir, 'prettier');
+    if (prettier) {
+      const res = tryExecQuiet(prettier.path, ['--check', filePath], prettier.dir, 15000, env);
+      if (!res.ok) {
+        return `[H13/format] ${displayPath} needs formatting (prettier --check). Run formatter or set HARNESS_AUTO_FORMAT=1.`;
+      }
+    }
+    return '';
+  }
+
+  if (ext === '.go') {
+    const res = tryExecQuiet('gofmt', ['-l', filePath], dir, 15000, env);
+    if (!res.skipped && (!res.ok || res.output.length > 0)) {
+      return `[H13/format] ${displayPath} needs formatting (gofmt -l). Run gofmt or set HARNESS_AUTO_FORMAT=1.`;
+    }
+    return '';
+  }
+
+  if (ext === '.py') {
+    const ruffRes = tryExecQuiet('ruff', ['format', '--check', filePath], dir, 15000, env);
+    if (!ruffRes.skipped) {
+      if (!ruffRes.ok) {
+        return `[H13/format] ${displayPath} needs formatting (ruff format --check). Run ruff format or set HARNESS_AUTO_FORMAT=1.`;
+      }
+      return '';
+    }
+    const blackRes = tryExecQuiet('black', ['--check', filePath], dir, 15000, env);
+    if (!blackRes.skipped && !blackRes.ok) {
+      return `[H13/format] ${displayPath} needs formatting (black --check). Run black or set HARNESS_AUTO_FORMAT=1.`;
+    }
+  }
+
+  return '';
+}
+
+function runTypecheckBatch(tsFiles, cwd, blockingIssues, env = process.env) {
   const tsconfigDirs = new Set();
   for (const file of tsFiles) {
     const found = findNearestUpward(path.dirname(file), 'tsconfig.json');
@@ -264,7 +347,7 @@ function runTypecheckBatch(tsFiles, cwd, blockingIssues) {
     const tsc = findLocalNodeBin(tsconfigDir, 'tsc');
     if (!tsc) continue;
 
-    const res = tryExecQuiet(tsc.path, ['--noEmit', '--pretty', 'false'], tsconfigDir, 45000);
+    const res = tryExecQuiet(tsc.path, ['--noEmit', '--pretty', 'false'], tsconfigDir, 45000, env);
     if (!res.ok && res.output) {
       const relDir = (path.relative(cwd, tsconfigDir) || '.').replace(/\\/g, '/');
       const errLines = res.output
@@ -325,13 +408,23 @@ function runStopGuards(event = {}, options = {}) {
   const warnRuleIds = [];
 
   if (isGuardEnabled('H13', 'stop:format-typecheck', { ...options, env })) {
-    for (const file of editedFiles) {
-      runProjectFormatter(file);
+    if (isAutoFormatEnabled(env)) {
+      for (const file of editedFiles) {
+        runProjectFormatter(file, env);
+      }
+    } else {
+      for (const file of editedFiles) {
+        const formatWarning = checkProjectFormatting(file, cwd, env);
+        if (formatWarning) {
+          warnings.push(formatWarning);
+          if (!warnRuleIds.includes('H13')) warnRuleIds.push('H13');
+        }
+      }
     }
     const tsFiles = editedFiles.filter((f) => TS_EXTS.has(path.extname(f).toLowerCase()));
     if (tsFiles.length > 0) {
       const prevLen = blockingIssues.length;
-      runTypecheckBatch(tsFiles, cwd, blockingIssues);
+      runTypecheckBatch(tsFiles, cwd, blockingIssues, env);
       if (blockingIssues.length > prevLen && !blockRuleIds.includes('H13')) {
         blockRuleIds.push('H13');
       }

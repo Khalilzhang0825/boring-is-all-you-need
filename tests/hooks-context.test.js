@@ -457,7 +457,7 @@ test('H01, H04, H05, H06, H20, H22, and Antigravity PreInvocation flush', (t) =>
     { host: 'claude', eventName: 'PreCompact', sessionId: 's-life', cwd: dataDir, transcriptPath: '/tmp/t.jsonl' },
     { env, memory, resolveDataDir: memory.resolveDataDir }
   );
-  assert.match(preCompactRes.additionalContext, /Session snapshot saved/);
+  assert.match(preCompactRes.additionalContext, /Session checkpoint saved/);
   assert.ok(preCompactRes.warnings.includes('docs/STATUS.md appears stale'));
 
   // Stop (H05 + H20 observe-only under Governed RSI + H22)
@@ -1074,14 +1074,15 @@ test('H20 observation learning: PreToolUse blocks/warns and PostToolUse preserve
   assert.equal(obsMemory.calls.recordObservation[3].detail.ruleId, 'SF01');
 
   recordPostToolObservation(
-    { cwd: projectDir, sessionId: 'obs-1', toolName: 'Bash', toolError: 'exit 1' },
+    { cwd: projectDir, sessionId: 'obs-1', toolName: 'Bash', toolError: 'ENOSPC: no space left on device' },
     { env, memory: obsMemory }
   );
   assert.equal(obsMemory.calls.recordObservation[4].type, 'tool-failure');
-  assert.equal(obsMemory.calls.recordObservation[4].detail.ruleId, 'H20:Bash');
+  assert.equal(obsMemory.calls.recordObservation[4].detail.errorCategory, 'disk-full');
+  assert.equal(obsMemory.calls.recordObservation[4].detail.ruleId, undefined, 'Generic H20:Bash must not override root-cause clustering');
 
-  // End-to-end with real core/memory + core/evolve: 4 repeated H10 blocks are observed on Stop without silent activation,
-  // then surface at SessionStart once explicitly proposed & promoted through Eval-Gate.
+  // End-to-end with real core/memory + core/evolve:
+  // (a) 4 retries in 1 session without repair evidence do NOT create a pending proposal
   for (let i = 0; i < 4; i += 1) {
     const b = dispatchEvent(
       { host: 'claude', eventName: 'PreToolUse', sessionId: 'obs-real', cwd: projectDir, toolName: 'Bash', toolInput: { command: `git commit --no-verify -m "msg-${i}"` } },
@@ -1100,6 +1101,25 @@ test('H20 observation learning: PreToolUse blocks/warns and PostToolUse preserve
   assert.doesNotMatch(beforePromote.additionalContext, /## Active Instincts/);
 
   const evolve = require('../core/evolve');
+  const unverifiedRes = evolve.generateProposals({ cwd: projectDir, minCount: 2, env });
+  assert.equal(unverifiedRes.created.length, 0, 'Same-session retries without repair evidence must not enter proposal queue');
+
+  // (b) Across 2 independent sessions with successful edit + exit-0 verification -> qualifies, promotes, and surfaces at SessionStart
+  for (const sid of ['obs-verified-1', 'obs-verified-2']) {
+    const b = dispatchEvent(
+      { host: 'claude', eventName: 'PreToolUse', sessionId: sid, cwd: projectDir, toolName: 'Bash', toolInput: { command: 'git commit --no-verify -m "wip"' } },
+      { env }
+    );
+    assert.equal(b.decision, 'block');
+    dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId: sid, cwd: projectDir, toolName: 'Edit', toolInput: { filePath: targetFile, oldString: 'const a = 1;', newString: 'const a = 2;' } },
+      { env }
+    );
+    dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId: sid, cwd: projectDir, toolName: 'Bash', toolInput: { command: 'npm test' } },
+      { env }
+    );
+  }
   const propRes = evolve.generateProposals({ cwd: projectDir, minCount: 2, env });
   assert.ok(propRes.created.length >= 1);
   const promoRes = evolve.promoteProposal(propRes.created[0].id, { cwd: projectDir, env });
@@ -1458,7 +1478,7 @@ test('ReplyStatus surfacing for watermarks/auto-save & H22 CLI-only desktop noti
     fs.rmSync(fakeHome, { recursive: true, force: true });
   });
 
-  // 1. UserPromptSubmit (Claude/Codex) checks H02 watermark & emits single [ReplyStatus] directive
+  // 1. Default standard profile suppresses forced [ReplyStatus] footer while keeping watermark signal
   let mockUsage = { inputTokens: 260000, contextTokens: 260000, windowTokens: 1000000, compactionCount: 0 };
   const memory = createStubMemory({
     dataDir,
@@ -1467,9 +1487,25 @@ test('ReplyStatus surfacing for watermarks/auto-save & H22 CLI-only desktop noti
   });
   const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
 
+  const defaultPromptRes = dispatchEvent(
+    { host: 'claude', eventName: 'UserPromptSubmit', sessionId: 'rs-default', cwd: dataDir, transcriptPath: '/tmp/c.jsonl', prompt: 'hello' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(defaultPromptRes.additionalContext, /\[SuggestCompact\]/);
+  assert.doesNotMatch(defaultPromptRes.additionalContext, /\[ReplyStatus/, 'Default standard profile must not force [ReplyStatus]');
+
+  const defaultCompactRes = dispatchEvent(
+    { host: 'codex', eventName: 'PostCompact', sessionId: 'rs-default', cwd: dataDir },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(defaultCompactRes.additionalContext, /\[Harness Post-Compaction Recovery\]/);
+  assert.doesNotMatch(defaultCompactRes.additionalContext, /\[ReplyStatus/);
+
+  // Explicit opt-in HARNESS_REPLY_STATUS=1 restores [ReplyStatus] directive on watermarks/auto-save
+  const optInEnv = { ...env, HARNESS_REPLY_STATUS: '1' };
   const promptRes = dispatchEvent(
     { host: 'claude', eventName: 'UserPromptSubmit', sessionId: 'rs-1', cwd: dataDir, transcriptPath: '/tmp/c.jsonl', prompt: 'hello' },
-    { env, memory, resolveDataDir: memory.resolveDataDir }
+    { env: optInEnv, memory, resolveDataDir: memory.resolveDataDir }
   );
   assert.match(promptRes.additionalContext, /\[SuggestCompact\]/);
   assert.match(promptRes.additionalContext, /\[ReplyStatus.*?\]: > 📎 上下文水位 26% \(260k\/1000k\)/);
@@ -1477,15 +1513,22 @@ test('ReplyStatus surfacing for watermarks/auto-save & H22 CLI-only desktop noti
   // Same bucket on consecutive UserPromptSubmit does not repeat
   const promptRepeat = dispatchEvent(
     { host: 'claude', eventName: 'UserPromptSubmit', sessionId: 'rs-1', cwd: dataDir, transcriptPath: '/tmp/c.jsonl', prompt: 'hello 2' },
-    { env, memory, resolveDataDir: memory.resolveDataDir }
+    { env: optInEnv, memory, resolveDataDir: memory.resolveDataDir }
   );
   assert.equal(promptRepeat.additionalContext, '');
 
-  // Crossing <= 25% remaining triggers AutoPreCompact with a single [ReplyStatus] (no duplicate [ReplyStatus] from H02)
+  // Crossing <= 25% remaining triggers AutoPreCompact with a single [ReplyStatus] when opted in (and 0 by default)
   mockUsage = { inputTokens: 800000, contextTokens: 800000, windowTokens: 1000000, compactionCount: 0 };
+  const autoDefault = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 'rs-2-off', cwd: dataDir, transcriptPath: '/tmp/ag.jsonl', prompt: 'continue' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(autoDefault.additionalContext, /\[AutoPreCompact\]/);
+  assert.doesNotMatch(autoDefault.additionalContext, /\[ReplyStatus/);
+
   const autoRes = dispatchEvent(
     { host: 'antigravity', eventName: 'PreInvocation', sessionId: 'rs-2', cwd: dataDir, transcriptPath: '/tmp/ag.jsonl', prompt: 'continue' },
-    { env, memory, resolveDataDir: memory.resolveDataDir }
+    { env: optInEnv, memory, resolveDataDir: memory.resolveDataDir }
   );
   assert.match(autoRes.additionalContext, /\[AutoPreCompact\]/);
   assert.match(autoRes.additionalContext, /已自动保存压缩前快照/);
@@ -1517,4 +1560,223 @@ test('ReplyStatus surfacing for watermarks/auto-save & H22 CLI-only desktop noti
   });
   assert.equal(sentBareCodex, true);
   assert.equal(sentCount, 1);
+});
+
+test('Ticket #15: SessionStart and PostCompact enforce unified final output budget including banner, markers, and explicit env cap', (t) => {
+  const dataDir = makeTempDir('harness-budget-data-');
+  const projectDir = makeTempDir('harness-budget-proj-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  const memory = require('../core/memory');
+  const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
+
+  fs.mkdirSync(path.join(projectDir, 'docs'), { recursive: true });
+  fs.writeFileSync(
+    path.join(projectDir, 'docs', 'STATUS.md'),
+    `# STATUS\n${'中文项目状态与背景说明-LongStatusBlock-'.repeat(300)}\n`,
+    'utf8'
+  );
+  memory.upsertInstinct(
+    {
+      id: 'budget-instinct',
+      title: 'Keep migrations reversible',
+      scope: 'project',
+      confidence: 0.9,
+      action: 'Always write down migration alongside up migration',
+    },
+    { cwd: projectDir, env }
+  );
+  memory.vaultHandoff(
+    {
+      fromHost: 'codex',
+      toHost: 'claude',
+      title: 'Finish budget test',
+      body: 'Verify PostCompact obeys HARNESS_SESSION_START_MAX_CHARS',
+    },
+    { cwd: projectDir, env }
+  );
+  memory.saveSessionSnapshot({ cwd: projectDir, sessionId: 'old-sess', env });
+
+  // 1. Default 8,000-char cap on PostCompact (with banner) and SessionStart
+  const startRes = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 'new-sess', cwd: projectDir },
+    { env }
+  );
+  assert.ok(startRes.additionalContext.length <= 8000, `SessionStart exceeded 8000: ${startRes.additionalContext.length}`);
+  assert.ok(startRes.additionalContext.includes('Keep migrations reversible'));
+  assert.ok(startRes.additionalContext.includes('Finish budget test'));
+
+  const postCompactRes = dispatchEvent(
+    { host: 'codex', eventName: 'PostCompact', sessionId: 'new-sess', cwd: projectDir },
+    { env }
+  );
+  assert.ok(postCompactRes.additionalContext.length <= 8000, `PostCompact exceeded 8000: ${postCompactRes.additionalContext.length}`);
+  assert.match(postCompactRes.additionalContext, /\[Harness Post-Compaction Recovery\]/);
+  assert.ok(postCompactRes.additionalContext.includes('Keep migrations reversible'));
+
+  // 2. Tight explicit cap via HARNESS_SESSION_START_MAX_CHARS=700 on PostCompact MUST include banner and still be <= 700
+  const tightEnv = { ...env, HARNESS_SESSION_START_MAX_CHARS: '700' };
+  const tightCompact = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', source: 'compact', sessionId: 'tight-sess', cwd: projectDir },
+    { env: tightEnv }
+  );
+  assert.ok(
+    tightCompact.additionalContext.length <= 700,
+    `Expected tight PostCompact <= 700 chars including banner, got ${tightCompact.additionalContext.length}`
+  );
+  assert.match(tightCompact.additionalContext, /\[Harness Post-Compaction Recovery\]/);
+  if (tightCompact.additionalContext.includes('--- BEGIN PRIOR-SESSION SUMMARY ---')) {
+    assert.ok(tightCompact.additionalContext.includes('--- END PRIOR-SESSION SUMMARY ---'));
+  }
+});
+
+test('Ticket #16: failed edits stay out of Stop batch list, skill hints cap at 1 & dedup across UserPromptSubmit and PreInvocation', (t) => {
+  const dataDir = makeTempDir('harness-t16-data-');
+  const projectDir = makeTempDir('harness-t16-proj-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  const env = baseEnv(dataDir, {
+    HARNESS_SKILL_VAULT_INDEX: 'off',
+    HARNESS_GLOBAL_SKILLS_DIR: 'off',
+    HARNESS_CLAUDE_SKILLS_DIR: 'off',
+  });
+
+  // 1. Failed Edit (toolError) and blocked Edit MUST NOT enter editedFiles or sessionEditedFiles
+  const brokenFile = path.join(projectDir, 'broken.js');
+  fs.writeFileSync(brokenFile, 'try { run(); } catch (e) {}\n', 'utf8');
+
+  // Blocked by H08 GateGuard on PreToolUse -> not tracked
+  const blockedPre = dispatchEvent(
+    { host: 'claude', eventName: 'PreToolUse', sessionId: 't16-edit', cwd: projectDir, toolName: 'Edit', toolInput: { filePath: brokenFile } },
+    { env }
+  );
+  assert.equal(blockedPre.decision, 'block');
+  assert.deepEqual(loadState('t16-edit', { env }).editedFiles, []);
+
+  // Failed PostToolUse (toolError set) -> MUST NOT enter editedFiles or sessionEditedFiles
+  dispatchEvent(
+    {
+      host: 'claude',
+      eventName: 'PostToolUse',
+      sessionId: 't16-edit',
+      cwd: projectDir,
+      toolName: 'Edit',
+      toolInput: { filePath: brokenFile, oldString: 'nope', newString: 'fixed' },
+      toolError: 'Target string not found in file',
+    },
+    { env }
+  );
+  const stAfterFail = loadState('t16-edit', { env });
+  assert.deepEqual(stAfterFail.editedFiles, [], 'Failed edit must not enter state.editedFiles');
+  assert.deepEqual(stAfterFail.sessionEditedFiles, [], 'Failed edit must not enter state.sessionEditedFiles');
+
+  // Stop runs cleanly without scanning the failed edit file
+  const stopRes = dispatchEvent(
+    { host: 'claude', eventName: 'Stop', sessionId: 't16-edit', cwd: projectDir, stopIteration: 1 },
+    { env }
+  );
+  assert.equal(stopRes.decision, 'allow', 'Stop must not inspect files whose edit failed');
+
+  // 2. Skill routing caps at 1 high-confidence match by default and deduplicates across UserPromptSubmit <-> PreInvocation
+  const skillsDir = path.join(projectDir, '.agents', 'skills');
+  for (const [name, keywords] of [
+    ['playwright-e2e', 'playwright, browser, e2e, screenshot'],
+    ['browser-inspect', 'browser, screenshot, dom, web'],
+    ['web-testing', 'browser, testing, e2e, web'],
+  ]) {
+    fs.mkdirSync(path.join(skillsDir, name), { recursive: true });
+    fs.writeFileSync(
+      path.join(skillsDir, name, 'SKILL.md'),
+      `---\nname: ${name}\nkeywords: [${keywords}]\ntags: [browser, testing]\n---\n`,
+      'utf8'
+    );
+  }
+
+  const routed = routeSkills('run playwright browser e2e screenshot check', { cwd: projectDir, env });
+  assert.equal(routed.matches.length, 1, 'Default skill-router must cap at 1 high-confidence match');
+  assert.equal(routed.matches[0].name, 'playwright-e2e');
+
+  // UserPromptSubmit emits hint once, then PreInvocation with same prompt is deduplicated
+  const memory = createStubMemory({ dataDir });
+  const ups = dispatchEvent(
+    { host: 'claude', eventName: 'UserPromptSubmit', sessionId: 't16-route', cwd: projectDir, prompt: 'run playwright browser e2e screenshot check' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.match(ups.additionalContext, /\[SkillHint\].*playwright-e2e/);
+  assert.doesNotMatch(ups.additionalContext, /browser-inspect/);
+
+  const preInvSame = dispatchEvent(
+    { host: 'antigravity', eventName: 'PreInvocation', sessionId: 't16-route', cwd: projectDir, prompt: '  run playwright   browser e2e screenshot check \n' },
+    { env, memory, resolveDataDir: memory.resolveDataDir }
+  );
+  assert.equal(preInvSame.additionalContext, '', 'PreInvocation must deduplicate same prompt already routed by UserPromptSubmit');
+});
+
+test('Ticket #19: SessionStart appends one-line RSI notice for mature pending proposals, deduplicates same evidence, and stays silent after rejection', (t) => {
+  const dataDir = makeTempDir('harness-t19-rsi-data-');
+  const projA = makeTempDir('harness-t19-rsi-projA-');
+  const projB = makeTempDir('harness-t19-rsi-projB-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projA, { recursive: true, force: true });
+    fs.rmSync(projB, { recursive: true, force: true });
+  });
+
+  const evolve = require('../core/evolve');
+  const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
+
+  // Create a mature pending proposal in projA (2 independent sessions)
+  for (let i = 1; i <= 2; i += 1) {
+    evolve.observePattern({
+      cwd: projA,
+      sessionId: `t19-s${i}`,
+      type: 'user-correction',
+      summary: 'Always verify Redis TTL on cache writes',
+      detail: { pattern: 'redis-ttl-check', fixHint: 'Always pass explicit EX TTL when writing Redis cache keys.' },
+      env,
+    });
+  }
+  const prop = evolve.generateProposals({ cwd: projA, minCount: 2, env }).created[0];
+  assert.ok(prop);
+
+  // 1. First SessionStart in projA appends a single-line RSI prompt containing proposal ID, project, and session count
+  const start1 = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 't19-next-1', cwd: projA },
+    { env }
+  );
+  const rsiLines1 = start1.additionalContext.split('\n').filter((l) => l.includes('[Governed RSI]'));
+  assert.equal(rsiLines1.length, 1, `Expected 1-line RSI prompt, got:\n${start1.additionalContext}`);
+  assert.ok(rsiLines1[0].includes(prop.id), 'Must include proposal ID');
+  assert.ok(rsiLines1[0].includes(path.basename(projA)), 'Must include target project name');
+  assert.match(rsiLines1[0], /2/, 'Must include recurring session count');
+  assert.ok(start1.additionalContext.length <= 8000);
+
+  // 2. Second SessionStart with same evidence does NOT repeat the notice
+  const start2 = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 't19-next-2', cwd: projA },
+    { env }
+  );
+  assert.doesNotMatch(start2.additionalContext, /\[Governed RSI\]/, 'Same evidence must not repeat RSI notice');
+
+  // 3. Project B must NOT see Project A's project-scoped proposal
+  const startProjB = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 't19-projb', cwd: projB },
+    { env }
+  );
+  assert.doesNotMatch(startProjB.additionalContext, /\[Governed RSI\]/);
+
+  // 4. Rejecting proposal keeps it silent until new evidence arrives
+  evolve.rejectProposal(prop.id, { reason: 'Not needed now', env });
+  evolve.generateProposals({ cwd: projA, minCount: 2, env });
+  const startAfterReject = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', sessionId: 't19-after-reject', cwd: projA },
+    { env }
+  );
+  assert.doesNotMatch(startAfterReject.additionalContext, /\[Governed RSI\]/, 'Rejected proposal must stay silent without new evidence');
 });

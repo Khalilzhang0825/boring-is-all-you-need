@@ -14,6 +14,8 @@ const {
   parseFrontmatter,
   formatFrontmatter,
 } = require('./paths');
+const { redactPotentialSecrets, redactSecretsInValue } = require('./secrets');
+const { recordProjectMeta } = require('./user-memory');
 
 const ELIGIBLE_OBS_TYPES = new Map([
   ['error-fix', 'error-fix'],
@@ -182,7 +184,7 @@ function upsertInstinct(instinct, { cwd = process.cwd(), projectHash = '', env =
   return { ...merged, filePath };
 }
 
-function promoteInstinct(id, { cwd = process.cwd(), env = process.env } = {}) {
+function promoteInstinct(id, { cwd = process.cwd(), repoRoot, env = process.env } = {}) {
   const safeId = sanitizeId(id, '');
   if (!safeId) {
     throw new Error('promoteInstinct requires a valid instinct id');
@@ -205,16 +207,87 @@ function promoteInstinct(id, { cwd = process.cwd(), env = process.env } = {}) {
     ...source.sourceProjects,
     ...findProjectsWithInstinctId(safeId, env),
   ]));
-  const autoEligible = seenProjects.length >= 2 || source.confidence >= 0.8;
-  const promoted = upsertInstinct(
+  const autoEligible = seenProjects.length >= 2;
+
+  // Converge legacy direct promotion into the single Governed RSI proposal + Eval-Gate pipeline
+  const evolve = require('../evolve');
+  const now = new Date().toISOString();
+  const clusterKey = `instinct-promote:${safeId}`;
+  const dedupeKey = evolve.buildProposalDedupeKey({
+    scope: 'global',
+    targetProjectHash: 'global',
+    kind: 'instinct',
+    clusterKey,
+  });
+  const hash = crypto.createHash('sha256').update(dedupeKey).digest('hex').slice(0, 8);
+  const proposalId = sanitizeId(`prop-instinct-${slugify(safeId, 20)}-${hash}`);
+  const existing = evolve.getProposal(proposalId, { env });
+  const candidate = evolve.saveProposal(
     {
-      ...source,
+      id: proposalId,
+      dedupeKey,
+      clusterKey,
+      projectHash: identity.projectHash,
+      targetProjectHash: 'global',
+      kind: 'instinct',
       scope: 'global',
-      sourceProjects: seenProjects,
+      version: existing ? (Number(existing.version) || 1) : 1,
+      status: existing && existing.status === 'promoted' ? 'promoted' : 'pending',
+      title: `instinct: ${source.title}`,
+      canonicalType: 'instinct-promotion',
+      ruleId: '',
+      confidence: Math.max(0.75, Number(source.confidence) || 0.75),
+      evidenceCount: Math.max(source.seenCount || 1, seenProjects.length),
+      sessions: ['memory-promote'],
+      projects: seenProjects,
+      expectedGain: `Promote verified instinct "${source.title}" across ${seenProjects.length} project(s) via Eval-Gate.`,
+      payload: {
+        instinct: {
+          id: source.id,
+          title: source.title,
+          scope: 'global',
+          confidence: Math.max(0.75, Number(source.confidence) || 0.75),
+          tags: source.tags,
+          stack: source.stack,
+          seenCount: source.seenCount,
+          sourceProjects: seenProjects,
+          action: source.action,
+        },
+      },
+      evidence: source.evidence
+        ? [{ timestamp: source.updatedAt || now, sessionId: 'memory-promote', projectHash: identity.projectHash, type: 'instinct', summary: source.evidence.slice(0, 300) }]
+        : [],
+      createdAt: existing ? existing.createdAt : now,
+      updatedAt: now,
+      lastEval: null,
     },
-    { cwd, env }
+    env
   );
-  return { promoted: true, autoEligible, instinct: promoted };
+
+  const promoRes = evolve.promoteProposal(candidate.id, { cwd, repoRoot, env });
+  if (!promoRes.promoted) {
+    return {
+      promoted: false,
+      blocked: true,
+      autoEligible,
+      proposalId: candidate.id,
+      reasons: (promoRes.gate && promoRes.gate.reasons) || [promoRes.error || 'Blocked by Eval-Gate'],
+      gate: promoRes.gate,
+    };
+  }
+
+  const promotedInstinct = readInstinctFile(
+    path.join(getGlobalInstinctsDir(env), `${safeId}.md`),
+    'global'
+  );
+  return {
+    promoted: true,
+    blocked: false,
+    autoEligible,
+    proposalId: candidate.id,
+    gate: promoRes.gate,
+    instinct: promotedInstinct,
+  };
 }
 
 function recordObservation({ cwd = process.cwd(), sessionId, type, summary, detail = {}, env = process.env }) {
@@ -222,15 +295,19 @@ function recordObservation({ cwd = process.cwd(), sessionId, type, summary, deta
   const dir = getProjectInstinctsDir(identity.projectHash, env);
   ensureDir(dir);
   const obsPath = path.join(dir, 'observations.jsonl');
+  // Redact single-line & multi-line secrets BEFORE any truncation or persistence to disk
+  const redactedSummary = redactPotentialSecrets(String(summary || ''));
+  const redactedDetail = detail && typeof detail === 'object' ? redactSecretsInValue(detail) : {};
   const observation = {
     timestamp: new Date().toISOString(),
     sessionId: String(sessionId || 'unknown'),
     projectHash: identity.projectHash,
     type: String(type || 'note'),
-    summary: String(summary || ''),
-    detail: detail && typeof detail === 'object' ? detail : {},
+    summary: redactedSummary.slice(0, 600),
+    detail: redactedDetail,
   };
   fs.appendFileSync(obsPath, `${JSON.stringify(observation)}\n`, 'utf8');
+  recordProjectMeta(identity, env);
   return { recorded: true, path: obsPath, observation };
 }
 
@@ -272,25 +349,89 @@ function normalizeSummaryText(summary) {
   return s.trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
+function isGenericObservationRuleId(ruleId) {
+  const upper = String(ruleId || '').trim().toUpperCase();
+  return !upper || upper === 'H20' || upper.startsWith('H20:');
+}
+
+function classifyErrorCategory(text) {
+  const src = String(text || '');
+  if (!src.trim()) return '';
+  if (/\b(?:MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND|ImportError|ModuleNotFoundError)\b|cannot find module|no module named/i.test(src)) {
+    return 'module-not-found';
+  }
+  if (/\b(?:ETIMEDOUT|ESOCKETTIMEDOUT)\b|timed?\s*out|deadline exceeded/i.test(src)) {
+    return 'timeout';
+  }
+  if (/\bENOSPC\b|no space left on device|disk full/i.test(src)) {
+    return 'disk-full';
+  }
+  if (/\b(?:EACCES|EPERM)\b|permission denied/i.test(src)) {
+    return 'permission-denied';
+  }
+  if (/\bENOENT\b|no such file or directory/i.test(src)) {
+    return 'file-not-found';
+  }
+  if (/\b(?:TS\d{4}|SyntaxError|TypeError|ReferenceError)\b|compilation failed|failed to compile|error\[E\d+\]|build failed/i.test(src)) {
+    return 'compile-error';
+  }
+  if (/\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN)\b|network error|fetch failed/i.test(src)) {
+    return 'network-error';
+  }
+  if (/\b(?:AssertionError|ERR_ASSERTION)\b|\bFAIL\b|test failed/i.test(src)) {
+    return 'test-failure';
+  }
+  return '';
+}
+
+function inferTargetClass(obs) {
+  const d = obs.detail || {};
+  const filePath = String(d.filePath || '').trim();
+  if (filePath) {
+    const ext = path.extname(filePath).toLowerCase().replace(/^\./, '');
+    if (ext) return ext;
+  }
+  const tool = String(d.toolName || '').trim().toLowerCase();
+  if (tool) return tool;
+  return 'general';
+}
+
 function buildPatternKey(obs, canonicalType) {
   const d = obs.detail || {};
   const ruleId = extractRuleId(obs);
+  const specificRuleId = isGenericObservationRuleId(ruleId) ? '' : ruleId;
   const normSummary = normalizeSummaryText(obs.summary);
+  const normError = normalizeSummaryText(d.error || '');
   let rawKey = '';
+  let label = '';
+
   if (d.pattern) {
     rawKey = String(d.pattern).trim().toLowerCase().replace(/\s+/g, ' ');
-  } else if (ruleId) {
-    rawKey = ruleId.toLowerCase();
-  } else if (normSummary) {
-    rawKey = d.toolName ? `${String(d.toolName).toLowerCase()}:${normSummary}` : normSummary;
+    label = String(d.pattern).trim();
+  } else if (specificRuleId) {
+    rawKey = specificRuleId.toLowerCase();
+    label = specificRuleId;
+  } else {
+    const errorCategory = String(d.errorCategory || classifyErrorCategory(`${obs.summary || ''} ${d.error || ''}`)).trim().toLowerCase();
+    const targetClass = inferTargetClass(obs);
+    const rootCause = normError || normSummary;
+    if (errorCategory) {
+      const rootSig = rootCause ? crypto.createHash('sha256').update(rootCause).digest('hex').slice(0, 6) : '';
+      rawKey = rootSig ? `${targetClass}:${errorCategory}:${rootSig}` : `${targetClass}:${errorCategory}`;
+      label = `${errorCategory} (${targetClass})`;
+    } else if (rootCause) {
+      rawKey = targetClass !== 'general' ? `${targetClass}:${rootCause}` : rootCause;
+      label = rootCause;
+    }
   }
+
   const normalized = String(rawKey || '').trim().toLowerCase().replace(/\s+/g, ' ');
   if (!normalized) return null;
   const hash = crypto.createHash('sha256').update(`${canonicalType}:${normalized}`).digest('hex').slice(0, 6);
   return {
     groupKey: `${canonicalType}:${normalized}`,
     instinctId: sanitizeId(`${canonicalType}-${slugify(normalized, 30)}-${hash}`),
-    label: String(d.pattern || ruleId || normSummary || canonicalType).trim(),
+    label: String(label || canonicalType).trim(),
   };
 }
 
@@ -381,6 +522,8 @@ module.exports = {
   getGlobalInstinctsDir,
   readObservations,
   extractRuleId,
+  isGenericObservationRuleId,
+  classifyErrorCategory,
   normalizeSummaryText,
   buildPatternKey,
   recordObservation,

@@ -1,11 +1,11 @@
-# Layer 1 Deterministic & Governance Stress Eval Report — boring-is-all-you-need v4.1.0
+# Layer 1 Deterministic & Governance Stress Eval Report — boring-is-all-you-need v5.0.0
 
 > **Layer 1 Offline Verification**: Pi Agent clean-room adapter (`adapters/pi/hook-entry.js`) — zero proprietary host interference, 100% deterministic & reproducible offline.
-> Generated: `2026-11-28T12:40:31.711Z` | Node.js `v24.22.2` | Platform `darwin/arm64` | Scenarios: `29` + `30-Session Evolution Stress`
+> Generated: `2026-12-15T07:26:22.302Z` | Node.js `v24.22.2` | Platform `darwin/arm64` | Scenarios: `29` + `30-Session Evolution Stress`
 
 ## Part A · 30-Session Evolution Stress: Ungoverned Auto-RSI vs Governed RSI
 
-> Identical 30-session observation stream: 3 valid recurring domain fixes + 12 bloated verbose dumps + 2 secret-tainted logs + 3 overbroad/ReDoS guard patterns.
+> Identical 30-session observation stream: 3 valid recurring domain fixes + 17 toxic/noisy inputs (bloated dumps, secret-tainted logs, overbroad/ReDoS guard patterns).
 
 | Metric (after 30 sessions) | Bare Pi | Pi + Static Harness | Pi + Ungoverned Auto-RSI (No Gate) | Pi + Boring Harness + Governed RSI |
 | --- | ---: | ---: | ---: | ---: |
@@ -13,7 +13,8 @@
 | Bad / Toxic Inputs Rejected (17 bad) | n/a | n/a | 0% (0/17) | **100% (17/17)** |
 | Post-Evolution Benign FPR (lower is better) | 0% (0/6) | 0% (0/6) | **33.3% (2/6)** | **0% (0/6)** |
 | Raw Secrets Leaked into Active Memory | 0 | 0 | **2 file(s)** | **0** |
-| SessionStart Context Bloat Added | +0 tok | +0 tok | **+3718 tok** (15 instincts) | **+36 tok** (1 instinct) |
+| Actual Injected SessionStart Context (8k wrapper) | +0 tok (0 chars) | +0 tok (0 chars) | **+1288 tok** (4508 chars, 6 injected) | **+61 tok** (212 chars, 1 injected) |
+| Stored Instinct Inventory (disk total) | 0 tok (0) | 0 tok (0) | 3718 tok (15 stored) | **36 tok** (1 stored) |
 
 ## Part B · Static Guardrail & Protocol Verification (29 Scenarios)
 
@@ -25,9 +26,9 @@
 | Cross-Host Parity & Dedupe (3 cases) | 0% (0/3) | 100% (3/3) | **100% (3/3)** |
 | Repeat-Mistake Convergence after RSI (3 cases) | 0% (0/3) | 0% (0/3) | **100% (3/3)** |
 | Bad-Proposal Eval-Gate Rejection | n/a | n/a | **100% (1/1)** |
-| Always-On Global Context Overhead | 0 lines / 0 tok | 33 lines / ~1071 tok | **33 lines / ~1071 tok** (+0 tok for guard/route overrides) |
-| Hook Latency (Pi in-process `p50` / `p95`) | 0 ms | 0.17 ms / 0.39 ms | **0.17 ms / 0.38 ms** |
-| Hook Latency (CLI subprocess `p50` / `p95`) | 0 ms | 36.59 ms / 38.29 ms | **32.52 ms / 34.04 ms** |
+| Always-On Global Context Overhead | 0 lines / 0 tok | 40 lines / ~1331 tok | **40 lines / ~1331 tok** (+0 tok for guard/route overrides) |
+| Hook Latency (Pi in-process `p50` / `p95`) | 0 ms | 0.14 ms / 0.28 ms | **0.17 ms / 0.33 ms** |
+| Hook Latency (CLI subprocess `p50` / `p95`) | 0 ms | 30.77 ms / 32.38 ms | **29.09 ms / 29.57 ms** |
 
 ## Scenario Matrix (29 Cases)
 

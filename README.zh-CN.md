@@ -20,12 +20,12 @@
 
 AI Coding Agent 在真实工程里翻车，绝大多数时候不是模型智力不够，而是**缺少确定性的工程护栏与状态连续性**：
 
-| 高频痛点 | 传统“写长 Prompt”方案 | Boring Harness (`v4.1.0`) |
+| 高频痛点 | 传统“写长 Prompt”方案 | Boring Harness (`v5.0.0`) |
 | --- | --- | --- |
 | **未读先改与高危破坏指令** | 在规则里口头要求“先读再改、别跑 `rm -rf` 或 `--no-verify`”，上下文一长就失效。 | **确定性 `PreToolUse` 守卫（`H08`–`H11`）**：物理拦截未读修改、敏感文件盲改、`rm -rf .git`、`git reset --hard`、Windows `Remove-Item -Recurse -Force`、Lint 配置篡改与 `--no-verify`。 |
 | **静默吞错掩盖故障** | 模型为了“让测试通过”悄悄写出空 `catch {}`、`except: pass` 或 `.catch(() => [])`。 | **零 LLM 静默吞错猎手（`H15` / `SF01`–`SF04`）**：在 `PostToolUse` 与 `Stop` 阶段确定性扫描 JS/TS、Python、Go 吞错模式。 |
 | **压缩后失忆与旧指令重放** | 上下文压缩后凭残缺摘要继续改代码，或把历史会话里已完成的任务当成新指令重做。 | **压缩恢复（`H04`）+ Stale-Replay 防护（`H01`）**：压缩后自动清空 GateGuard 读缓存、注入恢复铁律，并把历史快照显式标记为只读参考。 |
-| **多宿主配置漂移与 Skills 重复** | 在 Claude / Codex / Antigravity 之间来回复制几百行规则；Codex/Cursor 双扫 `~/.agents/skills` 造成大量重复挂载。 | **Core + 薄适配器架构**：唯一 `33` 行精简规则源（硬上限 `<= 75` 行）一键同步 4 宿主，内置 `harness skills dedupe` 与 `doctor` 防重检查。 |
+| **多宿主配置漂移与 Skills 重复** | 在 Claude / Codex / Antigravity 之间来回复制几百行规则；Codex/Cursor 双扫 `~/.agents/skills` 造成大量重复挂载。 | **Core + 薄适配器架构**：唯一 `40` 行精简规则源（硬上限 `<= 75` 行）一键同步 4 宿主，内置 `harness skills dedupe` 与 `doctor` 防重检查。 |
 | **黑盒“自进化”越改越乱** | 某些框架在后台静默往全局 Prompt 塞经验，导致上下文膨胀、规则冲突与误报飙升。 | **受控自进化 Governed RSI（`Observe → Propose → Eval-Gate → Promote / Rollback`）**：Hook 只观测不自改；任何晋升必须通过密钥、Token 预算、回归零退化与防误报门禁，且支持一键回滚。 |
 
 ---
