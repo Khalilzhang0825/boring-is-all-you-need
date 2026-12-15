@@ -9,8 +9,28 @@ const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 
 const memory = require('../core/memory');
+const { CORE_RULES_MAX_LINES } = require('../core/constants');
+const sharedAdapter = require('../adapters/shared');
+const claudeManifest = require('../adapters/claude/manifest');
+const antigravityManifest = require('../adapters/antigravity/manifest');
+const codexManifest = require('../adapters/codex/manifest');
+const piManifest = require('../adapters/pi/manifest');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
+
+function extractSection(markdown, headingPrefix, nextHeadingPrefix) {
+  const start = markdown.indexOf(headingPrefix);
+  assert.ok(start !== -1, `Missing section ${headingPrefix}`);
+  const end = nextHeadingPrefix ? markdown.indexOf(nextHeadingPrefix, start + headingPrefix.length) : -1;
+  return end === -1 ? markdown.slice(start) : markdown.slice(start, end);
+}
+
+function getNumberedClauses(sectionText) {
+  return sectionText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => /^\d+\.\s+/.test(line));
+}
 
 function makeSandbox(t, prefix = 'harness-mem-test-') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -32,13 +52,15 @@ function makeSandbox(t, prefix = 'harness-mem-test-') {
   };
 }
 
-test('global.core.md and global.zh-CN.md are strictly <= 75 lines, neutral, and contain required sections', () => {
+test('global.core.md and global.zh-CN.md are strictly <= 50 lines, neutral, and implement all 6 Output Contract clauses', () => {
   const enPath = path.join(REPO_ROOT, 'core', 'rules', 'global.core.md');
   const enRaw = fs.readFileSync(enPath, 'utf8');
   const enLines = (enRaw.match(/\n/g) || []).length;
-  assert.ok(enLines <= 75, `Expected EN <= 75 lines, got ${enLines}`);
+  assert.ok(enLines <= 50, `Expected EN <= 50 lines, got ${enLines}`);
+  assert.ok(enLines <= CORE_RULES_MAX_LINES, `Expected EN <= ${CORE_RULES_MAX_LINES} lines, got ${enLines}`);
   assert.equal(/khalil/i.test(enRaw), false, 'global.core.md must not hardcode personal names');
-  assert.ok(enRaw.includes('§1') && enRaw.includes('§2') && enRaw.includes('§3') && enRaw.includes('§4'));
+  assert.equal(/\/(?:Users|home)\/[a-z0-9._-]+\/|[A-Z]:\\Users\\[a-z0-9._-]+\\/i.test(enRaw), false, 'global.core.md must not contain local user paths');
+  assert.ok(enRaw.includes('§1') && enRaw.includes('§2') && enRaw.includes('§3') && enRaw.includes('§4') && enRaw.includes('§5'));
   assert.ok(enRaw.includes('SDD') && enRaw.includes('TDD'));
   assert.ok(enRaw.includes('Search-First'));
   assert.ok(enRaw.includes('shortcut: <limit>, <when to upgrade>'));
@@ -46,12 +68,151 @@ test('global.core.md and global.zh-CN.md are strictly <= 75 lines, neutral, and 
   assert.ok(enRaw.includes('git status'), 'Must include post-compaction recovery rule');
   assert.ok(/multi-agent/i.test(enRaw), 'Must include multi-agent claim rule');
 
+  // Verify EN §1 contains all 6 Output Contract clauses
+  const enSec1 = extractSection(enRaw, '## §1', '## §2');
+  const enClauses = getNumberedClauses(enSec1);
+  assert.equal(enClauses.length, 6, `Expected 6 clauses in EN §1, got ${enClauses.length}`);
+  assert.match(enClauses[0], /Decision Budget/i);
+  assert.match(enClauses[0], /D=0/);
+  assert.match(enClauses[0], /1[–-]2 sentences/i);
+  assert.match(enClauses[0], /2[–-]4 line/i);
+  assert.match(enClauses[1], /✅.*🟡.*⬜/);
+  assert.match(enClauses[1], /🔴/);
+  assert.match(enClauses[1], /fixed.*failed.*blocked/i);
+  assert.match(enClauses[1], /\b5\b.*(?:presentation-only|display-only)/i);
+  assert.match(enClauses[2], /Markdown tables/i);
+  assert.match(enClauses[2], /line one|first line/i);
+  assert.match(enClauses[2], /blocking/i);
+  assert.match(enClauses[2], />\s*📎/);
+  assert.match(enClauses[3], /purpose\/impact|purpose and impact/i);
+  assert.match(enClauses[3], /≤5|<=5/);
+  assert.match(enClauses[3], /path:line/);
+  assert.match(enClauses[3], /not.*never.*only/i);
+  assert.match(enClauses[3], /verbatim errors/i);
+  assert.match(enClauses[3], /hypotheses/i);
+  assert.match(enClauses[4], /Blacklist/i);
+  assert.match(enClauses[4], /Sure!/i);
+  assert.match(enClauses[4], /In summary/i);
+  assert.match(enClauses[4], /Let me know/i);
+  assert.match(enClauses[5], /Escape Hatch/i);
+  assert.match(enClauses[5], /Deliverables?/i);
+  assert.match(enClauses[5], /high-risk|irreversible/i);
+  assert.match(enClauses[5], /ELI5|elaborate/i);
+  assert.match(enClauses[5], /trade-offs/i);
+  assert.match(enClauses[5], /next turn/i);
+
   const zhPath = path.join(REPO_ROOT, 'core', 'rules', 'global.zh-CN.md');
   const zhRaw = fs.readFileSync(zhPath, 'utf8');
   const zhLines = (zhRaw.match(/\n/g) || []).length;
-  assert.ok(zhLines <= 75, `Expected zh-CN <= 75 lines, got ${zhLines}`);
+  assert.ok(zhLines <= 50, `Expected zh-CN <= 50 lines, got ${zhLines}`);
+  assert.ok(zhLines <= CORE_RULES_MAX_LINES, `Expected zh-CN <= ${CORE_RULES_MAX_LINES} lines, got ${zhLines}`);
   assert.equal(/khalil/i.test(zhRaw), false, 'global.zh-CN.md must not hardcode personal names');
-  assert.ok(zhRaw.includes('§1') && zhRaw.includes('§4') && zhRaw.includes('认领'));
+  assert.equal(/\/(?:Users|home)\/[a-z0-9._-]+\/|[A-Z]:\\Users\\[a-z0-9._-]+\\/i.test(zhRaw), false, 'global.zh-CN.md must not contain local user paths');
+  assert.ok(zhRaw.includes('§1') && zhRaw.includes('§2') && zhRaw.includes('§3') && zhRaw.includes('§4') && zhRaw.includes('§5') && zhRaw.includes('认领'));
+
+  // Verify zh-CN §1 contains all 6 semantically 1:1 Output Contract clauses
+  const zhSec1 = extractSection(zhRaw, '## §1', '## §2');
+  const zhClauses = getNumberedClauses(zhSec1);
+  assert.equal(zhClauses.length, 6, `Expected 6 clauses in zh-CN §1, got ${zhClauses.length}`);
+  assert.match(zhClauses[0], /Decision Budget/);
+  assert.match(zhClauses[0], /D=0/);
+  assert.match(zhClauses[0], /1[–-]2\s*句/);
+  assert.match(zhClauses[0], /2[–-]4\s*行/);
+  assert.match(zhClauses[1], /✅.*🟡.*⬜/);
+  assert.match(zhClauses[1], /🔴/);
+  assert.match(zhClauses[1], /已修.*失败.*阻塞/);
+  assert.match(zhClauses[1], /5\s*项.*仅限展示层/);
+  assert.match(zhClauses[2], /Markdown\s*表格/);
+  assert.match(zhClauses[2], /首行/);
+  assert.match(zhClauses[2], /阻塞/);
+  assert.match(zhClauses[2], />\s*📎/);
+  assert.match(zhClauses[3], /先讲目的.*后讲机制/);
+  assert.match(zhClauses[3], /≤5|<=5/);
+  assert.match(zhClauses[3], /path:line/);
+  assert.match(zhClauses[3], /不.*绝不.*仅/);
+  assert.match(zhClauses[3], /报错原文/);
+  assert.match(zhClauses[3], /事实与推断/);
+  assert.match(zhClauses[4], /黑名单/);
+  assert.match(zhClauses[4], /好的/);
+  assert.match(zhClauses[4], /综上所述/);
+  assert.match(zhClauses[4], /随时告诉我/);
+  assert.match(zhClauses[5], /Escape Hatch/);
+  assert.match(zhClauses[5], /Deliverable/);
+  assert.match(zhClauses[5], /高危.*不可逆/);
+  assert.match(zhClauses[5], /大白话/);
+  assert.match(zhClauses[5], /权衡/);
+  assert.match(zhClauses[5], /自动恢复/);
+});
+
+test('all 4 host adapters (Claude Code, Antigravity, Codex, Pi Agent) load upgraded Output Contract rules in EN and zh-CN without single-host style files', (t) => {
+  const sb = makeSandbox(t, 'harness-rules-4host-');
+  const fakeHome = sb.env.HOME;
+  fs.mkdirSync(fakeHome, { recursive: true });
+
+  const expectedEn = sharedAdapter.readCoreRules(REPO_ROOT, 'en', {});
+  const expectedZh = sharedAdapter.readCoreRules(REPO_ROOT, 'zh-CN', {});
+  assert.equal(
+    sharedAdapter.getCoreRulesPath(REPO_ROOT, '', {}),
+    path.join(REPO_ROOT, 'core', 'rules', 'global.core.md')
+  );
+  assert.equal(
+    sharedAdapter.getCoreRulesPath(REPO_ROOT, '', { HARNESS_RULES_LANG: 'zh-CN' }),
+    path.join(REPO_ROOT, 'core', 'rules', 'global.zh-CN.md')
+  );
+  assert.equal(
+    sharedAdapter.readCoreRules(REPO_ROOT, '', { HARNESS_RULES_LANG: 'zh-CN' }),
+    expectedZh
+  );
+
+  const hosts = [
+    { name: 'claude', manifest: claudeManifest, rulesSuffix: path.join('.claude', 'CLAUDE.md') },
+    { name: 'antigravity', manifest: antigravityManifest, rulesSuffix: path.join('.gemini', 'config', 'plugins', 'boring-harness', 'rules', 'global.md') },
+    { name: 'codex', manifest: codexManifest, rulesSuffix: path.join('.codex', 'AGENTS.md') },
+    { name: 'pi', manifest: piManifest, rulesSuffix: path.join('.pi', 'agent', 'AGENTS.md') },
+  ];
+
+  for (const mode of [
+    { label: 'en', rulesOpt: 'en', env: {}, expected: expectedEn },
+    { label: 'zh-CN', rulesOpt: 'zh-CN', env: {}, expected: expectedZh },
+    { label: 'env-zh-CN', rulesOpt: '', env: { HARNESS_RULES_LANG: 'zh-CN' }, expected: expectedZh },
+  ]) {
+    const modeHome = path.join(fakeHome, mode.label);
+    fs.mkdirSync(modeHome, { recursive: true });
+    for (const host of hosts) {
+      const plan = host.manifest.buildPlan({
+        homeDir: modeHome,
+        repoRoot: REPO_ROOT,
+        rulesOpt: mode.rulesOpt,
+        env: mode.env,
+      });
+      const rulesOp = plan.operations.find(
+        (op) => op.type === 'write' && op.targetPath === path.join(modeHome, host.rulesSuffix)
+      );
+      assert.ok(rulesOp, `${host.name} (${mode.label}) must include a write op for ${host.rulesSuffix}`);
+      assert.equal(rulesOp.content, mode.expected, `${host.name} (${mode.label}) must deploy exact core rules`);
+      const sec1 = extractSection(rulesOp.content, '## §1', '## §2');
+      assert.equal(getNumberedClauses(sec1).length, 6, `${host.name} (${mode.label}) must load all 6 Output Contract clauses`);
+      assert.ok(sec1.includes('Decision Budget') && sec1.includes('Escape Hatch') && sec1.includes('> 📎'));
+
+      // Verify inspectStatus recognizes the deployed rules file as matching
+      fs.mkdirSync(path.dirname(rulesOp.targetPath), { recursive: true });
+      fs.writeFileSync(rulesOp.targetPath, rulesOp.content, 'utf8');
+      const status = host.manifest.inspectStatus({
+        homeDir: modeHome,
+        repoRoot: REPO_ROOT,
+        rulesOpt: mode.rulesOpt,
+        env: mode.env,
+      });
+      assert.equal(status.details.rulesMatch, true, `${host.name} (${mode.label}) inspectStatus must report rulesMatch=true`);
+
+      // ADR-0005: no host-specific output-styles files emitted by any adapter
+      assert.equal(
+        plan.operations.some((op) => /output-styles/i.test(String(op.targetPath || ''))),
+        false,
+        `${host.name} (${mode.label}) must not emit host-specific output-styles files (ADR-0005)`
+      );
+    }
+  }
 });
 
 test('starter doc templates exist in core/templates/docs/', () => {
