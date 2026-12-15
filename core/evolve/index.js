@@ -6,6 +6,7 @@ const {
   resolveProjectIdentity,
   ensureDir,
   atomicWriteFile,
+  sanitizeId,
   tryParseJson,
   parseFrontmatter,
 } = require('../memory/paths');
@@ -54,6 +55,31 @@ function resolveTargetScopeMeta(proposal, cwd) {
   return { scope, targetProjectHash };
 }
 
+function resolveEffectiveInstinctTarget(proposal, { cwd, env }) {
+  const { scope, targetProjectHash } = resolveTargetScopeMeta(proposal, cwd);
+  const inst = proposal.payload.instinct;
+  const effectiveInstScope = inst.scope === 'global' || scope === 'global' ? 'global' : 'project';
+  const safeInstId = sanitizeId(inst.id, '');
+  if (!safeInstId) {
+    throw new Error(`Invalid instinct id in proposal ${proposal.id}`);
+  }
+  const identity = resolveProjectIdentity(cwd);
+  const resolvedProjectHash = sanitizeId(
+    targetProjectHash || proposal.projectHash || identity.projectHash,
+    identity.projectHash
+  );
+  const targetDir = effectiveInstScope === 'global'
+    ? getGlobalInstinctsDir(env)
+    : getProjectInstinctsDir(resolvedProjectHash, env);
+  return {
+    effectiveInstScope,
+    safeInstId,
+    resolvedProjectHash,
+    targetDir,
+    filePath: path.join(targetDir, `${safeInstId}.md`),
+  };
+}
+
 function sameOverrideSlot(existing, id, scope, targetProjectHash, proposalId) {
   if (!existing || typeof existing !== 'object') return false;
   if (proposalId && existing.proposalId === proposalId) return true;
@@ -94,12 +120,8 @@ function captureSnapshot(proposal, { cwd, env }) {
   let instinctExisted = false;
   let instinctRaw = null;
   if (proposal.kind === 'instinct' && proposal.payload && proposal.payload.instinct) {
-    const inst = proposal.payload.instinct;
-    const identity = resolveProjectIdentity(cwd);
-    const targetDir = inst.scope === 'global'
-      ? getGlobalInstinctsDir(env)
-      : getProjectInstinctsDir(targetProjectHash || identity.projectHash, env);
-    instinctPath = path.join(targetDir, `${inst.id}.md`);
+    const target = resolveEffectiveInstinctTarget(proposal, { cwd, env });
+    instinctPath = target.filePath;
     instinctExisted = fs.existsSync(instinctPath);
     instinctRaw = instinctExisted ? fs.readFileSync(instinctPath, 'utf8') : null;
   }
@@ -255,17 +277,19 @@ function promoteProposal(id, { cwd = process.cwd(), repoRoot, env = process.env 
   try {
     if (proposal.kind === 'instinct') {
       const inst = proposal.payload.instinct;
+      const target = resolveEffectiveInstinctTarget(proposal, { cwd, env });
       const evidenceText = (proposal.evidence || [])
         .map((e) => redactPotentialSecrets(`- [${e.timestamp || 'n/a'}] (${e.sessionId}) ${e.summary}`))
         .join('\n');
       const saved = upsertInstinct(
         {
           ...inst,
-          scope: inst.scope === 'global' || scope === 'global' ? 'global' : 'project',
+          id: target.safeInstId,
+          scope: target.effectiveInstScope,
           confidence: Math.max(0.75, Number(inst.confidence) || 0.75),
           evidence: evidenceText,
         },
-        { cwd, projectHash: targetProjectHash || proposal.projectHash || '', env }
+        { cwd, projectHash: target.resolvedProjectHash, env }
       );
       appliedTarget = saved.filePath;
     } else if (proposal.kind === 'guard-tuning') {

@@ -4,10 +4,10 @@ const COMPLETE_PEM_PRIVATE_KEY_RE =
   /-----BEGIN (?:(?:RSA|OPENSSH|EC|DSA|ENCRYPTED|PGP)\s+)?PRIVATE KEY(?:\s+BLOCK)?-----[\s\S]*?-----END (?:(?:RSA|OPENSSH|EC|DSA|ENCRYPTED|PGP)\s+)?PRIVATE KEY(?:\s+BLOCK)?-----/g;
 
 const UNCLOSED_PEM_PRIVATE_KEY_RE =
-  /-----BEGIN (?:(?:RSA|OPENSSH|EC|DSA|ENCRYPTED|PGP)\s+)?PRIVATE KEY(?:\s+BLOCK)?-----(?:\r?\n(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash):[^\r\n]*|[A-Za-z0-9+/=]{16,}[ \t]*)(?=\r?\n|$))*/g;
+  /-----BEGIN (?:(?:RSA|OPENSSH|EC|DSA|ENCRYPTED|PGP)\s+)?PRIVATE KEY(?:\s+BLOCK)?-----(?:(?:\r?\n(?:Proc-Type|DEK-Info|Version|Comment|Hash):[^\r\n]*)+(?:\r?\n[ \t]*)?)?(?:\r?\n[A-Za-z0-9+/=]{16,}[ \t]*(?=\r?\n|$))*/g;
 
 const MULTILINE_YAML_SECRET_RE =
-  /^([ \t]*(?:[A-Za-z0-9_-]*_)?(?:api_key|apikey|secret|token|password|passwd|private_key)['"]?\s*:\s*[|>]-?[ \t]*\r?\n)((?:[ \t]+\S[^\r\n]*(?:\r?\n|$))+)/gim;
+  /^([ \t]*(?:[A-Za-z0-9_-]*_)?(?:api_key|apikey|secret|token|password|passwd|private_key)['"]?\s*:\s*[|>](?:[+-]?\d+|\d+[+-]?|[+-])?[ \t]*\r?\n)((?:[ \t]+\S[^\r\n]*(?:\r?\n|$))+)/gim;
 
 const REDACTED_MARKER_RE = /\[REDACTED:[a-z0-9_]+\]/i;
 

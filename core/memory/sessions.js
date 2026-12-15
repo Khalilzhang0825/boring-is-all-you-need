@@ -18,6 +18,7 @@ const { recordProjectMeta } = require('./user-memory');
 const {
   READONLY_MEMORY_BEGIN,
   READONLY_MEMORY_END,
+  sanitizeReadOnlyBoundaryContent,
   wrapReadOnlyMemory,
   recordRecallReceipt,
 } = require('./recall');
@@ -508,7 +509,8 @@ function truncateSectionBodyPreservingBoundary(rawText, availBodyChars) {
 function wrapPriorSession(rawSummary) {
   const trimmed = String(rawSummary || '').trim();
   if (!trimmed) return '';
-  return `${STALE_REPLAY_HEADER}\n${PRIOR_BEGIN}\n${trimmed}\n${PRIOR_END}`;
+  const safeBody = sanitizeReadOnlyBoundaryContent(trimmed);
+  return `${STALE_REPLAY_HEADER}\n${PRIOR_BEGIN}\n${safeBody}\n${PRIOR_END}`;
 }
 
 /**
@@ -555,7 +557,7 @@ function fitFinalContextOutput({
     bannerText || headerText || footerText || rawPrior || normalizedSections.length > 0
   );
   if (limit === 0) {
-    return { text: '', truncated: hasAnyInput, charCount: 0, maxChars: 0, includedSections: [] };
+    return { text: '', truncated: hasAnyInput, charCount: 0, maxChars: 0, includedSections: [], sectionTexts: {} };
   }
 
   let usedChars = 0;
@@ -717,6 +719,7 @@ function fitFinalContextOutput({
 
   const orderedBlocks = [];
   const includedSections = [];
+  const sectionTexts = {};
   if (selectedBanner) {
     orderedBlocks.push(selectedBanner);
     includedSections.push('banner');
@@ -728,6 +731,7 @@ function fitFinalContextOutput({
   for (const sec of selectedSections) {
     orderedBlocks.push(sec.text);
     includedSections.push(sec.id);
+    sectionTexts[sec.id] = sec.text;
   }
   if (selectedPriorBlock) {
     orderedBlocks.push(selectedPriorBlock);
@@ -745,6 +749,7 @@ function fitFinalContextOutput({
     charCount: text.length,
     maxChars: limit,
     includedSections,
+    sectionTexts,
   };
 }
 
@@ -876,7 +881,7 @@ function loadSessionStartBundle({
   const memorySummaryText = memorySummary.text
     ? wrapReadOnlyMemory(memorySummary.text, {
         label: 'Memory Summary',
-        sourceIds: memorySummary.includedIds || [],
+        sourceIds: memorySummary.emittedIds || memorySummary.includedIds || [],
       })
     : '';
 
@@ -957,19 +962,37 @@ function loadSessionStartBundle({
     maxChars: effectiveMaxChars,
   });
 
+  const emittedSummaryText = (fitted.sectionTexts && fitted.sectionTexts.memorySummary) || '';
+  const candidateItems = Array.isArray(memorySummary.selectedEntries) && memorySummary.selectedEntries.length > 0
+    ? memorySummary.selectedEntries
+    : (memorySummary.selectedIds || memorySummary.includedIds || []).map((id) => ({
+        id,
+        title: id,
+        scope: 'user',
+        kind: 'summary',
+        version: 1,
+        score: 1,
+      }));
+  const innerOmittedReasons = new Map(
+    (memorySummary.omittedEntries || []).map((item) => [item.id, item.reason || 'budget-cap'])
+  );
+
   if (
-    fitted.includedSections.includes('memorySummary')
-    && memorySummary.text
-    && (memorySummary.includedIds.length > 0 || memorySummary.activityMapCount > 0)
+    memorySummary.text
+    && (candidateItems.length > 0 || (fitted.includedSections.includes('memorySummary') && memorySummary.activityMapCount > 0))
   ) {
-    const emittedItems = (memorySummary.includedIds || []).map((id) => ({
-      id,
-      title: id,
-      scope: 'user',
-      kind: 'summary',
-      version: 1,
-      score: 1,
-    }));
+    const emittedItems = [];
+    const omittedItems = [];
+    for (const item of candidateItems) {
+      if (emittedSummaryText.includes(`[mem:${item.id}]`)) {
+        emittedItems.push(item);
+      } else {
+        omittedItems.push({
+          ...item,
+          reason: innerOmittedReasons.get(item.id) || 'budget-cap',
+        });
+      }
+    }
     recordRecallReceipt(
       {
         hookEvent: 'SessionStart',
@@ -977,10 +1000,14 @@ function loadSessionStartBundle({
         scope: 'user',
         projectHash: identity.projectHash,
         query: 'SessionStart:MemorySummary',
-        selected: emittedItems,
+        selected: candidateItems,
         emitted: emittedItems,
-        omitted: [],
-        budget: { maxItems: emittedItems.length, maxTokens: 600, usedTokens: Math.ceil(memorySummary.charCount / 4) },
+        omitted: omittedItems,
+        budget: {
+          maxItems: candidateItems.length,
+          maxTokens: 600,
+          usedTokens: Math.ceil(emittedSummaryText.length / 4),
+        },
       },
       { cwd, projectHash: identity.projectHash, env: e }
     );

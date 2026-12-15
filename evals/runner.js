@@ -64,10 +64,11 @@ async function measureModeLatency(mode) {
               pattern: 'kubectl\\s+delete\\s+.*prod',
               decision: 'block',
               message: 'Blocked by governed RSI rule',
+              scope: 'global',
               proposalId: 'prop-bench',
             },
           ],
-          skillSynonyms: [{ patterns: ['灰度发布'], tokens: ['kubernetes', 'rollout'], proposalId: 'prop-bench-sr' }],
+          skillSynonyms: [{ patterns: ['灰度发布'], tokens: ['kubernetes', 'rollout'], scope: 'global', proposalId: 'prop-bench-sr' }],
         },
         env
       );

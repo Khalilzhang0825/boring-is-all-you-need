@@ -76,7 +76,71 @@ const CONFLICT_TOPICS = [
       { value: 'double', re: /(?:双引号|\bdouble\s+quotes?\b)/i },
     ],
   },
+  {
+    topic: 'runtime-language',
+    values: [
+      { value: 'typescript', re: /\btypescript\b/i },
+      { value: 'python', re: /\bpython(?:\s*3)?\b/i },
+      { value: 'go', re: /\bgolang\b|\bgo\s+1\.\d+\b/i },
+      { value: 'rust', re: /\brust\b|\bcargo\b/i },
+      { value: 'javascript', re: /\bjavascript\b/i },
+    ],
+  },
+  {
+    topic: 'indent-style',
+    values: [
+      { value: 'tabs', re: /(?:\buse\s+tabs\b|\btab\s+indentation\b|缩进.*制表符)/i },
+      { value: '2-spaces', re: /(?:\b2[- ]space\s+indent|\b2\s+spaces?\b|2\s*空格)/i },
+      { value: '4-spaces', re: /(?:\b4[- ]space\s+indent|\b4\s+spaces?\b|4\s*空格)/i },
+    ],
+  },
+  {
+    topic: 'semicolons',
+    values: [
+      { value: 'no-semicolons', re: /(?:\bno\s+semicolons?\b|\bomit\s+semicolons?\b|不加分号|不用分号)/i },
+      { value: 'semicolons', re: /(?:\buse\s+semicolons?\b|\brequire\s+semicolons?\b|\balways\s+semicolons?\b|使用分号)/i },
+    ],
+  },
 ];
+
+const MAX_REPO_TRUTH_DOC_BYTES = 16 * 1024;
+const REPO_TRUTH_DOC_FILES = [
+  { relPath: 'AGENTS.md', source: 'AGENTS.md' },
+  { relPath: 'CLAUDE.md', source: 'CLAUDE.md' },
+  { relPath: path.join('docs', 'SPEC.md'), source: 'docs/SPEC.md' },
+];
+
+function readBoundedUtf8(filePath, maxBytes = MAX_REPO_TRUTH_DOC_BYTES) {
+  let fd = null;
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size <= 0) return '';
+    const toRead = Math.min(stat.size, maxBytes);
+    const buf = Buffer.alloc(toRead);
+    fd = fs.openSync(filePath, 'r');
+    const bytesRead = fs.readSync(fd, buf, 0, toRead, 0);
+    return buf.subarray(0, bytesRead).toString('utf8');
+  } catch (err) {
+    if (process.env.HARNESS_DEBUG === '1') {
+      process.stderr.write(`[harness:classify] bounded doc read skipped (${filePath}): ${err && err.message ? err.message : String(err)}\n`);
+    }
+    return '';
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // intentional: fd already closed or invalid during cleanup
+      }
+    }
+  }
+}
+
+function stripNegatedDirectives(text) {
+  return String(text || '')
+    .replace(/\b(?:do\s+not|don't|never|avoid|forbid|disallow)\s+(?:use|using|run|running|prefer|install|commit)\s+[A-Za-z0-9_.:/-]+/gi, ' ')
+    .replace(/(?:不要|禁止|切勿|别)(?:使用|用|运行)[A-Za-z0-9_.:/-]+/g, ' ');
+}
 
 function computePromotionCandidateKey(text) {
   const normalized = String(text || '')
@@ -291,6 +355,23 @@ function detectRepoTruth(projectRoot) {
             truths.push({ topic: sig.topic, value: sig.value, source: 'package.json#scripts.test' });
           }
         }
+      }
+    }
+  }
+
+  for (const doc of REPO_TRUTH_DOC_FILES) {
+    const docPath = path.join(projectRoot, doc.relPath);
+    if (!fs.existsSync(docPath)) continue;
+    const raw = readBoundedUtf8(docPath, MAX_REPO_TRUTH_DOC_BYTES);
+    if (!raw) continue;
+    const docSignals = extractConflictSignals(stripNegatedDirectives(raw));
+    for (const sig of docSignals) {
+      if (!truths.some((t) => t.topic === sig.topic)) {
+        truths.push({
+          topic: sig.topic,
+          value: sig.value,
+          source: doc.source,
+        });
       }
     }
   }

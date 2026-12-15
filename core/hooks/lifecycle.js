@@ -131,7 +131,10 @@ function hasCodexNativeNotify(env = process.env) {
   try {
     const raw = fs.readFileSync(cfgPath, 'utf8');
     return /^\s*notify\s*=/m.test(raw);
-  } catch {
+  } catch (err) {
+    if ((env && env.HARNESS_DEBUG === '1') || process.env.HARNESS_DEBUG === '1') {
+      process.stderr.write(`[harness:notify] hasCodexNativeNotify failed: ${err && err.message ? err.message : String(err)}\n`);
+    }
     /* intentional: unreadable codex config falls back to assuming no native notify */
     return false;
   }

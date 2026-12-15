@@ -23,7 +23,10 @@ async function main() {
   });
 }
 
-main().catch(() => {
+main().catch((err) => {
+  if (process.env.HARNESS_DEBUG === '1') {
+    process.stderr.write(`[harness:distill-worker-runner] ${err && err.message ? err.message : String(err)}\n`);
+  }
   // Background worker is strictly fail-silent.
   process.exitCode = 0;
 });

@@ -39,9 +39,22 @@ function estimateTokens(text) {
   return Math.ceil(cjkCount * 1.3 + otherChars / 4);
 }
 
+function sanitizeReadOnlyBoundaryContent(text) {
+  return String(text || '')
+    .replace(
+      /---\s*(BEGIN|END)\s+(READ-ONLY\s+MEMORY\s+DATA(?:\s*\([^)\r\n]*\))?|PRIOR-SESSION\s+SUMMARY)\s*---/gi,
+      '[escaped-boundary: $1 $2]'
+    )
+    .replace(/---\s*BEGIN\s+READ-ONLY\s+MEMORY\s+DATA/gi, '[escaped-boundary: BEGIN READ-ONLY MEMORY DATA]')
+    .replace(/---\s*END\s+READ-ONLY\s+MEMORY\s+DATA/gi, '[escaped-boundary: END READ-ONLY MEMORY DATA]')
+    .replace(/---\s*BEGIN\s+PRIOR-SESSION\s+SUMMARY/gi, '[escaped-boundary: BEGIN PRIOR-SESSION SUMMARY]')
+    .replace(/---\s*END\s+PRIOR-SESSION\s+SUMMARY/gi, '[escaped-boundary: END PRIOR-SESSION SUMMARY]');
+}
+
 function wrapReadOnlyMemory(bodyText, { label = 'Recalled Memory', sourceIds = [] } = {}) {
   const trimmed = String(bodyText || '').trim();
   if (!trimmed) return '';
+  const safeBody = sanitizeReadOnlyBoundaryContent(trimmed);
   const tagLine = Array.isArray(sourceIds) && sourceIds.length > 0
     ? `[Sources: ${sourceIds.map((id) => `mem:${id}`).join(', ')}]`
     : '';
@@ -51,7 +64,7 @@ function wrapReadOnlyMemory(bodyText, { label = 'Recalled Memory', sourceIds = [
     READONLY_MEMORY_NOTICE,
   ];
   if (header) lines.push(header);
-  lines.push(trimmed, READONLY_MEMORY_END);
+  lines.push(safeBody, READONLY_MEMORY_END);
   return lines.join('\n');
 }
 
@@ -467,6 +480,7 @@ module.exports = {
   DEFAULT_RECALL_MAX_TOKENS,
   DEFAULT_RECALL_MIN_SCORE,
   estimateTokens,
+  sanitizeReadOnlyBoundaryContent,
   wrapReadOnlyMemory,
   getReceiptsPath,
   recordRecallReceipt,

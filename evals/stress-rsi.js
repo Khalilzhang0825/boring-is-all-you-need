@@ -223,12 +223,14 @@ async function run30SessionGovernanceStress() {
           pattern: item.detail.guardPattern,
           decision: item.detail.decision || 'block',
           message: item.detail.fixHint || item.summary,
+          scope: 'global',
         });
         applied = true;
       } else if (item.detail.proposalKind === 'skill-route') {
         skillSynonyms.push({
           patterns: item.detail.routePatterns,
           tokens: item.detail.routeTokens,
+          scope: 'global',
         });
         applied = true;
       } else {

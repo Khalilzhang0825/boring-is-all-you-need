@@ -391,7 +391,7 @@ function buildMemorySummary({
   const skippedProfile = normalizedHost === 'codex' && codexNative.exists;
 
   const profileEntries = skippedProfile
-    ? []
+    ? userEntries.filter((e) => e.category === 'profile' && Boolean(e.pinned))
     : userEntries.filter((e) => e.category === 'profile');
   const prefEntries = userEntries.filter((e) => e.category === 'preference' || (e.pinned && e.category !== 'profile' && e.category !== 'tip'));
   const tipEntries = userEntries.filter(
@@ -441,8 +441,14 @@ function buildMemorySummary({
     for (const secId of trimOrder) {
       const sec = sections.find((s) => s.id === secId);
       if (!sec || sec.lines.length === 0) continue;
-      // First shorten individual lines in this section
-      sec.lines = sec.lines.map((line) => (line.length > 90 ? `${line.slice(0, 87)}...` : line));
+      // First shorten individual lines in this section without slicing through `[mem:<id>]` tags
+      sec.lines = sec.lines.map((line) => {
+        if (line.length <= 90) return line;
+        const tagMatch = /^-\s*\[mem:[^\]]+\](?:\s*\[pinned\])?\s*/.exec(line);
+        const minPrefix = tagMatch ? tagMatch[0].length : 0;
+        const targetLen = Math.max(90, minPrefix + 16);
+        return line.length > targetLen ? `${line.slice(0, targetLen - 3)}...` : line;
+      });
       text = renderSummarySections(sections);
       if (text.length <= cap) break;
       // Next drop tail lines (preserving at least 1 line for pinned preferences or activity map when possible)
@@ -459,16 +465,40 @@ function buildMemorySummary({
     }
   }
 
-  const includedIds = [
-    ...profileEntries.map((e) => e.id),
-    ...prefEntries.map((e) => e.id),
-    ...tipEntries.map((e) => e.id),
-  ];
-
   text = redactPotentialSecrets(text);
   if (persist && text) {
     atomicWriteFile(getMemorySummaryPath(env), `${text}\n`);
   }
+
+  const candidateEntries = [
+    ...profileEntries,
+    ...prefEntries,
+    ...tipEntries,
+  ];
+  const toReceiptEntry = (entry, extra = {}) => ({
+    id: entry.id,
+    title: entry.title || entry.id,
+    scope: 'user',
+    kind: entry.kind || 'summary',
+    version: Number.isFinite(entry.version) ? entry.version : 1,
+    score: 1,
+    ...extra,
+  });
+
+  const selectedEntries = candidateEntries.map((e) => toReceiptEntry(e));
+  const emittedEntries = [];
+  const omittedEntries = [];
+  for (const entry of candidateEntries) {
+    if (text.includes(`[mem:${entry.id}]`)) {
+      emittedEntries.push(toReceiptEntry(entry));
+    } else {
+      omittedEntries.push(toReceiptEntry(entry, { reason: 'budget-cap' }));
+    }
+  }
+
+  const selectedIds = selectedEntries.map((e) => e.id);
+  const emittedIds = emittedEntries.map((e) => e.id);
+  const omittedIds = omittedEntries.map((e) => e.id);
 
   return {
     text,
@@ -477,13 +507,19 @@ function buildMemorySummary({
     truncated,
     codexNativeDetected: codexNative.exists,
     skippedProfile,
-    includedIds,
+    includedIds: emittedIds,
+    selectedIds,
+    emittedIds,
+    omittedIds,
+    selectedEntries,
+    emittedEntries,
+    omittedEntries,
     activityMapCount: activityMap.length,
     sections: {
-      profileCount: profileLines.length,
-      preferencesCount: prefLines.length,
-      tipsCount: tipLines.length,
-      activityMapCount: activityLines.length,
+      profileCount: sections.find((s) => s.id === 'profile').lines.length,
+      preferencesCount: sections.find((s) => s.id === 'preferences').lines.length,
+      tipsCount: sections.find((s) => s.id === 'tips').lines.length,
+      activityMapCount: sections.find((s) => s.id === 'activity').lines.length,
     },
   };
 }

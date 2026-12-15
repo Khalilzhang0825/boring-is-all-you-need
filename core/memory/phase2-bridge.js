@@ -37,12 +37,29 @@ function redactSecretsStrict(text) {
   return { text: redactPotentialSecrets(text), redactedCount: findings.length, findings };
 }
 
+function isStrictlyWrappedReadOnly(text) {
+  if (!text.startsWith(READONLY_BOUNDARY_BEGIN) || !text.endsWith(READONLY_BOUNDARY_END)) {
+    return false;
+  }
+  const inner = text.slice(READONLY_BOUNDARY_BEGIN.length, text.length - READONLY_BOUNDARY_END.length);
+  if (
+    /---\s*(?:BEGIN|END)\s+READ-ONLY\s+MEMORY\s+DATA/i.test(inner)
+    || inner.includes(READONLY_BOUNDARY_BEGIN)
+    || inner.includes(READONLY_BOUNDARY_END)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function wrapReadOnlyReference(body, meta = {}, options = {}) {
   const trimmed = String(body || '').trim();
-  if (!trimmed || trimmed.includes(READONLY_BOUNDARY_BEGIN)) return trimmed;
+  if (!trimmed) return '';
+  if (isStrictlyWrappedReadOnly(trimmed)) return trimmed;
   const resolved = resolvePhase2Pipeline(options);
   const wrapFn = typeof resolved.wrapReadOnlyMemory === 'function' ? resolved.wrapReadOnlyMemory : recallMod.wrapReadOnlyMemory;
-  return wrapFn(trimmed, {
+  const safeTrimmed = recallMod.sanitizeReadOnlyBoundaryContent(trimmed);
+  return wrapFn(safeTrimmed, {
     label: meta.origin || 'readonly-memory',
     sourceIds: meta.sourceIds || (meta.origin ? [meta.origin] : []),
   });

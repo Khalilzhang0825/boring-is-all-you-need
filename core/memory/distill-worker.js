@@ -852,37 +852,39 @@ async function runDistillWorker({
     return { ok: true, skipped: true, reason: 'disabled' };
   }
 
-  const pkg = packageDistillationInput({ cwd, env, pipeline });
-  if (!pkg || !pkg.hasPending) {
-    return { ok: true, skipped: true, reason: 'no-pending-queue' };
-  }
-
-  const prevStatus = readWorkerStatusFile(env);
-
-  // Cooldown check
-  if (config.cooldownMs > 0 && prevStatus.lastRunAt) {
-    const lastMs = Date.parse(prevStatus.lastRunAt);
-    if (Number.isFinite(lastMs) && nowMs - lastMs < config.cooldownMs) {
-      return { ok: true, skipped: true, reason: 'cooldown' };
-    }
-  }
-
-  // Max retries cap check for identical failing queue
-  if (
-    prevStatus.consecutiveFailures >= config.maxRetries &&
-    prevStatus.failedQueueFingerprint &&
-    prevStatus.failedQueueFingerprint === pkg.queueFingerprint
-  ) {
-    return { ok: true, skipped: true, reason: 'max-retries-exceeded' };
-  }
-
   const lockPath = getWorkerLockPath(env);
   const runAtIso = new Date(nowMs).toISOString();
   let lock = null;
+  let prevStatus = {};
+  let pkg = null;
   try {
     lock = acquireWorkerLock(lockPath, { staleLockMs: config.staleLockMs, nowMs });
     if (!lock.acquired) {
       return { ok: true, skipped: true, reason: 'locked' };
+    }
+
+    pkg = packageDistillationInput({ cwd, env, pipeline });
+    if (!pkg || !pkg.hasPending) {
+      return { ok: true, skipped: true, reason: 'no-pending-queue' };
+    }
+
+    prevStatus = readWorkerStatusFile(env);
+
+    // Cooldown check (strictly inside locked critical section to eliminate TOCTOU)
+    if (config.cooldownMs > 0 && prevStatus.lastRunAt) {
+      const lastMs = Date.parse(prevStatus.lastRunAt);
+      if (Number.isFinite(lastMs) && nowMs - lastMs < config.cooldownMs) {
+        return { ok: true, skipped: true, reason: 'cooldown' };
+      }
+    }
+
+    // Max retries cap check for identical failing queue (strictly inside locked critical section)
+    if (
+      prevStatus.consecutiveFailures >= config.maxRetries &&
+      prevStatus.failedQueueFingerprint &&
+      prevStatus.failedQueueFingerprint === pkg.queueFingerprint
+    ) {
+      return { ok: true, skipped: true, reason: 'max-retries-exceeded' };
     }
     let driverResult;
     if (config.driver === 'http') {
@@ -910,7 +912,7 @@ async function runDistillWorker({
           lastError: safeError,
           lastErrorCode: driverResult.code || 'DRIVER_ERROR',
           consecutiveFailures: nextFailures,
-          failedQueueFingerprint: pkg.queueFingerprint,
+          failedQueueFingerprint: pkg ? pkg.queueFingerprint : (prevStatus.failedQueueFingerprint || null),
           totalRuns: (prevStatus.totalRuns || 0) + 1,
           totalFailures: (prevStatus.totalFailures || 0) + 1,
         },
@@ -948,7 +950,7 @@ async function runDistillWorker({
           lastError: safeError,
           lastErrorCode: applyResult.code || 'VALIDATION_ERROR',
           consecutiveFailures: nextFailures,
-          failedQueueFingerprint: pkg.queueFingerprint,
+          failedQueueFingerprint: pkg ? pkg.queueFingerprint : (prevStatus.failedQueueFingerprint || null),
           totalRuns: (prevStatus.totalRuns || 0) + 1,
           totalFailures: (prevStatus.totalFailures || 0) + 1,
         },
@@ -1001,7 +1003,7 @@ async function runDistillWorker({
           lastError: safeError,
           lastErrorCode: 'UNEXPECTED_ERROR',
           consecutiveFailures: nextFailures,
-          failedQueueFingerprint: pkg.queueFingerprint,
+          failedQueueFingerprint: pkg ? pkg.queueFingerprint : (prevStatus.failedQueueFingerprint || null),
           totalRuns: (prevStatus.totalRuns || 0) + 1,
           totalFailures: (prevStatus.totalFailures || 0) + 1,
         },

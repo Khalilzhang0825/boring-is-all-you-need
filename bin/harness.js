@@ -509,11 +509,15 @@ function handleMemoryCommand(positionals, opts, env) {
   if (sub === 'read') {
     const id = positionals[1];
     if (!id) throw new Error('memory read requires <id>');
-    const doc = memory.vaultRead(id, { cwd, env });
+    const doc = memory.readMemoryEntry(id, { cwd, env }) || memory.vaultRead(id, { cwd, env });
     if (!doc) {
-      throw new Error(`Vault entry not found: ${id}`);
+      throw new Error(`Memory entry not found: ${id}`);
     }
-    console.log(typeof doc === 'string' ? doc : JSON.stringify(doc, null, 2));
+    if (opts.json) {
+      console.log(JSON.stringify(doc, null, 2));
+    } else {
+      console.log(typeof doc === 'string' ? doc : JSON.stringify(doc, null, 2));
+    }
     return;
   }
 

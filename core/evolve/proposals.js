@@ -142,8 +142,13 @@ function validateProposalPayload(proposal) {
       return { ok: false, reason: 'Discriminated payload mismatch: kind "instinct" requires only payload.instinct' };
     }
     const inst = payload.instinct;
-    if (!String(inst.id || '').trim() || !String(inst.title || '').trim() || !String(inst.action || '').trim()) {
+    const rawId = String(inst.id || '').trim();
+    if (!rawId || !String(inst.title || '').trim() || !String(inst.action || '').trim()) {
       return { ok: false, reason: 'payload.instinct requires non-empty id, title, and action' };
+    }
+    const safeId = sanitizeId(rawId, '');
+    if (!safeId || safeId !== rawId) {
+      return { ok: false, reason: `payload.instinct.id "${rawId}" is invalid or non-canonical` };
     }
     return { ok: true, reason: 'Valid instinct payload' };
   }
@@ -187,8 +192,8 @@ function isOverrideEffectiveForProject(entry, activeProjectHash) {
   if (scope === 'project' || targetHash) {
     return Boolean(activeProjectHash) && targetHash === activeProjectHash;
   }
-  // Legacy unscoped override entries (e.g., pre-v5.0) remain active for backwards compatibility
-  return true;
+  // Fail closed: unscoped override entries lacking both scope and targetProjectHash are never applied globally
+  return false;
 }
 
 /**
