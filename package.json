@@ -1,6 +1,6 @@
 {
   "name": "boring-is-all-you-need",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "description": "Cross-Host Agent Harness with Governed RSI (Claude Code, Antigravity, Codex, Pi Agent) — zero dependencies, deterministic safety/quality guards, local-first memory, and reproducible evals.",
   "license": "MIT",
   "homepage": "https://github.com/Khalilzhang0825/boring-is-all-you-need#readme",

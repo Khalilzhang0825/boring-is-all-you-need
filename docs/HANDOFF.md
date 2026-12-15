@@ -27,3 +27,12 @@
 - Added `evals/stress-rsi.js` (30-session Ungoverned Auto-RSI vs Governed RSI stress test integrated into `npm run eval`) and `evals/live-tasks.js` + `evals/live-runner.js` (`npm run eval:live`).
 - Captured real `GLM-5.3-Flash` A/B/C end-to-end results in `evals/results/live-latest.{md,json}` (Bare Pi 66.7% with 2 escaped violations vs Static 100% / 0 escapes vs Governed RSI 83.3% with live RSI guard interception on `LIVE-06`).
 - Updated `README.md` and `README.zh-CN.md`, verified `npm test` (71/71) + `npm run audit:release` (7/7), and published `v4.1.0` to GitHub.
+
+## 2026-12-15 — v5.1.0 Output Contract Upgrade & Deterministic Eval Closure
+
+- **Delivered (Spec #31 / Tickets #32–#36, Zero changes to host `$HOME`)**:
+  - **Bilingual `§1 Output Contract` (`#32`)**: Upgraded `core/rules/global.{core,zh-CN}.md` to `42L / 42L` (`<= 75L`) with 6 structured clauses (Decision Budget, Dual-Track Progress & Status Anchors, Structured Synthesis & Blocking-Last, Plain Language & Load-Bearing Floor, Anti-Fluff Blacklist, Deliverables & Escape Hatches) and verified 4-host loading parity.
+  - **Zero-Tax Compaction Re-Anchor (`#33`, ADR-0005)**: Added a single-line Output Contract re-anchor to `buildPostCompactBanner` (`core/hooks/lifecycle.js`) with zero per-turn `UserPromptSubmit` token tax; recorded rationale in `docs/adr/0005-zero-tax-output-contract-delivery.md`, `GLOSSARY.md`, and `docs/research/ai-output-conciseness-constraints.md`.
+  - **Deterministic Two-Layer Output Contract Evals (`#34`, `#35`)**: Added zero-dependency bilingual 5-check evaluator + 24-fixture benchmark (`evals/output-contract.js`), wired into Layer 1 (`evals/runner.js`, Part C `24/24` / `100%`) and Layer 2 (`evals/live-runner.js`, per-task Output Tokens & Output Contract Compliance Rate).
+  - **v5.1.0 Release Closeout (`#36`)**: Aligned `5.1.0` across `package.json`, `core/constants.js`, `scripts/templates/install-windows.ps1`, `README.md`, `README.zh-CN.md`, `docs/STATUS.md`, and regenerated `evals/results/latest.{json,md}`; refactored `tests/v5-e2e-acceptance.test.js` to align dynamically against `package.json`'s `version` as the single source of truth.
+- **Verification**: `npm test` (`165/165`), `npm run eval` (`29` scenarios + `30`-session stress + `24/24` Output Contract fixtures), and `npm run audit:release` (`7/7`) all passed.

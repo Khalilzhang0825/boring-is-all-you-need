@@ -95,29 +95,59 @@ function startLoopbackServer(handler) {
   });
 }
 
-test('#29 v5.0.0 version identifiers are unified across package, constants, CLI, templates, READMEs, and eval artifacts', () => {
+test('#36 version identifiers are dynamically aligned to package.json (v5.1.0) across constants, CLI, templates, READMEs, and eval artifacts', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '5.0.0', 'package.json version must be 5.0.0');
-  assert.equal(VERSION, '5.0.0', 'core/constants.js VERSION must be 5.0.0');
+  const expectedVersion = pkg.version;
+  const expectedTag = `v${expectedVersion}`;
+
+  assert.equal(expectedVersion, '5.1.0', 'current release package.json version must be 5.1.0');
+  assert.equal(VERSION, expectedVersion, `core/constants.js VERSION must match package.json (${expectedVersion})`);
 
   const helpRes = runCli(['--help'], { cwd: REPO_ROOT, env: process.env });
   assert.equal(helpRes.status, 0, helpRes.stderr);
-  assert.ok(helpRes.stdout.includes('v5.0.0'), 'CLI --help must advertise v5.0.0');
-  assert.ok(!helpRes.stdout.includes('v4.1.0'), 'CLI --help must not contain stale v4.1.0');
+  const helpVersions = helpRes.stdout.match(/\bv\d+\.\d+\.\d+\b/g) || [];
+  assert.ok(
+    helpVersions.length >= 1 && helpVersions.every((v) => v === expectedTag),
+    `CLI --help version tags must all equal ${expectedTag}, found: ${helpVersions.join(', ')}`
+  );
 
   const ps1 = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'templates', 'install-windows.ps1'), 'utf8');
-  assert.ok(ps1.includes('v5.0.0'), 'install-windows.ps1 must reference v5.0.0');
-  assert.ok(!ps1.includes('v4.1.0'), 'install-windows.ps1 must not contain stale v4.1.0');
+  const ps1Versions = ps1.match(/\bv\d+\.\d+\.\d+\b/g) || [];
+  assert.ok(
+    ps1Versions.length >= 1 && ps1Versions.every((v) => v === expectedTag),
+    `install-windows.ps1 version tags must all equal ${expectedTag}, found: ${ps1Versions.join(', ')}`
+  );
 
   const readmeEn = fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
   const readmeZh = fs.readFileSync(path.join(REPO_ROOT, 'README.zh-CN.md'), 'utf8');
-  assert.ok(readmeEn.includes('v5.0.0'), 'README.md must reference v5.0.0');
-  assert.ok(readmeZh.includes('v5.0.0'), 'README.zh-CN.md must reference v5.0.0');
+  assert.ok(readmeEn.includes(expectedTag), `README.md must reference ${expectedTag}`);
+  assert.ok(readmeZh.includes(expectedTag), `README.zh-CN.md must reference ${expectedTag}`);
 
   const latestEvalJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'evals', 'results', 'latest.json'), 'utf8'));
   const latestEvalMd = fs.readFileSync(path.join(REPO_ROOT, 'evals', 'results', 'latest.md'), 'utf8');
-  assert.equal(latestEvalJson.version, '5.0.0', 'evals/results/latest.json version must be 5.0.0');
-  assert.ok(latestEvalMd.includes('v5.0.0'), 'evals/results/latest.md must reference v5.0.0');
+  assert.equal(
+    latestEvalJson.version,
+    expectedVersion,
+    `evals/results/latest.json version must match package.json (${expectedVersion})`
+  );
+  assert.ok(latestEvalMd.includes(expectedTag), `evals/results/latest.md must reference ${expectedTag}`);
+
+  assert.ok(
+    latestEvalJson.outputContract && typeof latestEvalJson.outputContract === 'object',
+    'evals/results/latest.json must include outputContract benchmark summary'
+  );
+  assert.equal(latestEvalJson.outputContract.total, 24, 'latest.json outputContract must cover 24 fixtures');
+  assert.equal(latestEvalJson.outputContract.accurate, 24, 'latest.json outputContract must score 24/24');
+  assert.equal(latestEvalJson.outputContract.accuracyPct, 100, 'latest.json outputContract accuracy must be 100%');
+  assert.equal(latestEvalJson.modes.static.metrics.alwaysOnRulesLines, 42, 'latest.json must reflect 42L global rules');
+  assert.ok(
+    latestEvalMd.includes('Part C · Output Contract Deterministic Fixture Benchmark'),
+    'evals/results/latest.md must include Output Contract benchmark section'
+  );
+  assert.ok(
+    latestEvalMd.includes('100% (24/24)'),
+    'evals/results/latest.md must report 100% (24/24) Output Contract accuracy'
+  );
 });
 
 test('#29 cross-phase E2E: Phase 1 RSI & 8k budget + Phase 2 memory & BM25 recall + Phase 3 Codex import & async worker', async (t) => {

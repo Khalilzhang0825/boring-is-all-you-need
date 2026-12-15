@@ -2,8 +2,31 @@
 
 ## Current Phase
 
-- Phase: **Ready for Release v5.0.0 (`boring-is-all-you-need` — Governed RSI Hardening, Cross-Host Two-Tier Memory + BM25 Recall, Optional Async Distillation Worker & Codex Read-Only Import)**
-- Last Updated: 2026-12-14
+- Phase: **Ready for Release v5.1.0 (`boring-is-all-you-need` — Upgraded 6-Clause Bilingual Output Contract, Zero-Tax PostCompact Re-Anchor & Deterministic Two-Layer Output Contract Evals)**
+- Last Updated: 2026-12-15
+
+## 2026-12-15（v5.1.0 — Output Contract 升级、压缩单行重锚与确定性双层评测闭环）
+
+### Completed
+
+- **Bilingual `§1 Output Contract` Upgrade & 4-Host Parity (`#32`)**:
+  - Refined `core/rules/global.core.md` and `core/rules/global.zh-CN.md` to `42L / 42L` (`<= 75L` hard budget) with 6 structured clauses: Decision Budget reply scaling, Dual-Track Progress & Status Anchors (`✅ · 🟡 · ⬜` + standalone `🔴` blocker line), Structured Synthesis & Blocking-Last, Plain Language & Load-Bearing Floor (`path:line`, negations, numbers, verbatim errors), Anti-Fluff Blacklist, and Deliverables & Automatic Escape Hatch.
+  - Verified clean native loading across Claude Code, Antigravity, Codex, and Pi Agent (`tests/memory.test.js`).
+- **Zero-Tax `PostCompact` Single-Line Re-Anchor (`#33`, ADR-0005)**:
+  - Appended a 1-line Output Contract re-anchor inside `buildPostCompactBanner` (`core/hooks/lifecycle.js`) so compaction recovery automatically re-anchors reply discipline without per-turn `UserPromptSubmit` token tax or disturbing optional `[ReplyStatus]` footers (`tests/hooks-context.test.js`).
+  - Documented architecture rationale and domain terms in `docs/adr/0005-zero-tax-output-contract-delivery.md`, `GLOSSARY.md`, and `docs/research/ai-output-conciseness-constraints.md`.
+- **Deterministic Bilingual Output Contract Checker & Two-Layer Eval Wiring (`#34`, `#35`)**:
+  - Built zero-dependency bilingual 5-check evaluator and 24-fixture benchmark corpus (`evals/output-contract.js`, `tests/output-contract.test.js`) covering no filler opener, blocking question last (with `> 📎` footer exemption), anti-fluff blacklist, load-bearing floor, and flat-list visual cap (`<= 5` with Escape Hatch).
+  - Wired Output Contract evaluation into Layer 1 (`evals/runner.js`, Part C 24/24 deterministic fixture gate) and Layer 2 (`evals/live-runner.js`, per-task Output Tokens & Output Contract Compliance Rate) with full unit/integration tests (`tests/evals.test.js`).
+- **v5.1.0 Release Alignment, Dynamic Acceptance Refactor & Full Audit (`#36`)**:
+  - Unified `5.1.0` version identifiers across `package.json`, `core/constants.js`, `scripts/templates/install-windows.ps1`, `README.md`, `README.zh-CN.md`, `docs/STATUS.md`, `docs/HANDOFF.md`, and regenerated `evals/results/latest.{json,md}` (`42L` global rules + `24/24` / `100%` Output Contract benchmark).
+  - Refactored `tests/v5-e2e-acceptance.test.js` to align dynamically against `package.json`'s `version` as the single source of truth (while explicitly asserting `5.1.0` and Output Contract snapshot artifacts).
+
+### Verification Summary (v5.1.0)
+
+- `npm test`: `165/165` passed, `0` failed, `0` skipped.
+- `npm run eval`: PASS (`29` scenarios + `30`-session stress + `24/24` / `100%` Output Contract fixtures, `42L / ~1850 tok`).
+- `npm run audit:release`: PASS (`7/7`).
 
 ## 2026-12-14（v5.0.0 — 受控自进化闭环加固、跨宿主双层记忆与 BM25 召回、可选异步 Distillation Worker 与 Codex 只读导入）
 
