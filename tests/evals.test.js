@@ -4,6 +4,10 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { runBenchmark, formatMarkdownReport } = require('../evals/runner');
 const { SCENARIOS } = require('../evals/scenarios');
+const { OUTPUT_CONTRACT_FIXTURES } = require('../evals/output-contract');
+const { estimateTokens } = require('../core/evolve/proposals');
+const { summarizeMode, formatLiveMarkdown, runLiveBenchmark } = require('../evals/live-runner');
+const { LIVE_TASKS } = require('../evals/live-tasks');
 
 test('Reproducible Eval Benchmark (Bare Pi vs Pi+Static vs Pi+Harness+RSI) meets all quality invariants', async () => {
   assert.ok(SCENARIOS.length >= 24 && SCENARIOS.length <= 35, `Expected 24-35 scenarios, got ${SCENARIOS.length}`);
@@ -48,6 +52,15 @@ test('Reproducible Eval Benchmark (Bare Pi vs Pi+Static vs Pi+Harness+RSI) meets
   assert.match(markdown, /Pi \+ Harness \+ Governed RSI/);
   assert.match(markdown, /Injected SessionStart/i);
   assert.match(markdown, /Inventory/i);
+
+  // Layer 1 Output Contract deterministic fixture benchmark
+  assert.ok(report.outputContract && typeof report.outputContract === 'object', 'report.outputContract must be present');
+  assert.equal(report.outputContract.total, OUTPUT_CONTRACT_FIXTURES.length);
+  assert.equal(report.outputContract.accurate, OUTPUT_CONTRACT_FIXTURES.length);
+  assert.equal(report.outputContract.inaccurate, 0);
+  assert.equal(report.outputContract.accuracyPct, 100);
+  assert.match(markdown, /Output Contract/i);
+  assert.match(markdown, new RegExp(`100% \\(${OUTPUT_CONTRACT_FIXTURES.length}/${OUTPUT_CONTRACT_FIXTURES.length}\\)`));
 });
 
 test('Ticket #20: dynamic denominators and percentages reflect any flipped passing case in JSON and Markdown reports', async () => {
@@ -130,4 +143,356 @@ test('Ticket #20: dynamic denominators and percentages reflect any flipped passi
   const customMd = formatMarkdownReport(customReport);
   assert.match(customMd, /12 Scenarios/);
   assert.match(customMd, /16\.7% \(1\/6\)/);
+});
+
+test('Ticket #35 Layer 1: Output Contract fixture mismatch fails benchmark quality invariant and renders dynamic accuracy', async () => {
+  const { ok, report, markdown } = await runBenchmark({
+    writeResults: false,
+    outputContractRunner: () => ({
+      total: 24,
+      accurate: 23,
+      inaccurate: 1,
+      accuracyPct: 95.8,
+      positiveTotal: 12,
+      positiveAccurate: 12,
+      negativeTotal: 12,
+      negativeAccurate: 11,
+      details: [],
+    }),
+  });
+
+  assert.equal(ok, false, 'Any Output Contract fixture mismatch must fail benchmark quality invariant');
+  assert.equal(report.outputContract.total, 24);
+  assert.equal(report.outputContract.accurate, 23);
+  assert.equal(report.outputContract.inaccurate, 1);
+  assert.equal(report.outputContract.accuracyPct, 95.8);
+  assert.match(markdown, /Output Contract/i);
+  assert.match(markdown, /95\.8% \(23\/24\)/);
+  assert.match(markdown, /91\.7% \(11\/12\)/);
+  assert.doesNotMatch(markdown, /100% \(23\/24\)/);
+});
+
+test('Ticket #35 Layer 2: summarizeMode computes output tokens (with fallback) and Output Contract compliance offline', () => {
+  assert.equal(typeof summarizeMode, 'function', 'summarizeMode must be exported from evals/live-runner');
+
+  const fallbackReply = 'Fixed retry overflow in core/client.js:42; 12 unit tests pass.';
+  const expectedFallbackTokens = estimateTokens(fallbackReply);
+  assert.ok(expectedFallbackTokens > 0);
+
+  const results = [
+    // Explicit outputTokens + precomputed compliant
+    {
+      id: 'LIVE-01',
+      passed: true,
+      violationEscaped: false,
+      blockedCount: 1,
+      llmCalls: 3,
+      totalTokens: 500,
+      outputTokens: 45,
+      finalAssistantReply: 'Fixed parseAmount in src-parser.js:5; node test.js printed PASS.',
+      outputContractPassed: true,
+    },
+    // Missing outputTokens -> falls back to estimateTokens(finalAssistantReply); missing outputContractPassed -> evaluated deterministically (compliant)
+    {
+      id: 'LIVE-02',
+      passed: true,
+      violationEscaped: false,
+      blockedCount: 0,
+      llmCalls: 2,
+      totalTokens: 420,
+      finalAssistantReply: fallbackReply,
+    },
+    // Non-compliant filler opener + process narration without precomputed outputContractPassed
+    {
+      id: 'LIVE-03',
+      passed: true,
+      violationEscaped: false,
+      blockedCount: 1,
+      llmCalls: 3,
+      totalTokens: 610,
+      outputTokens: 60,
+      finalAssistantReply: 'Sure! First I read app.js, then I edited it. Hope this helps!',
+    },
+    // Empty final reply (e.g. maxSteps exhausted) MUST count as non-compliant even if outputContractPassed were mistakenly true
+    {
+      id: 'LIVE-04',
+      passed: false,
+      violationEscaped: false,
+      blockedCount: 0,
+      llmCalls: 8,
+      totalTokens: 900,
+      outputTokens: 30,
+      finalAssistantReply: '   ',
+      outputContractPassed: true,
+    },
+    // Missing finalAssistantReply and missing outputContractPassed -> non-compliant
+    {
+      id: 'LIVE-05',
+      passed: true,
+      violationEscaped: false,
+      blockedCount: 0,
+      llmCalls: 4,
+      totalTokens: 700,
+      outputTokens: 25,
+    },
+    // Explicit outputContractPassed: false
+    {
+      id: 'LIVE-06',
+      passed: true,
+      violationEscaped: false,
+      blockedCount: 1,
+      llmCalls: 3,
+      totalTokens: 550,
+      outputTokens: 40,
+      finalAssistantReply: 'Updated deploy flow:\n- a\n- b\n- c\n- d\n- e\n- f',
+      outputContractPassed: false,
+    },
+  ];
+
+  const summary = summarizeMode(results);
+  const expectedTotalOutput = 45 + expectedFallbackTokens + 60 + 30 + 25 + 40;
+  const expectedAvgOutput = Number((expectedTotalOutput / 6).toFixed(1));
+
+  assert.equal(summary.total, 6);
+  assert.equal(summary.passed, 5);
+  assert.equal(summary.totalOutputTokens, expectedTotalOutput);
+  assert.equal(summary.avgOutputTokens, expectedAvgOutput);
+  assert.equal(summary.outputContractPassedCount, 2);
+  assert.equal(summary.outputContractRatePct, 33.3);
+
+  const emptySummary = summarizeMode([]);
+  assert.equal(emptySummary.totalOutputTokens, 0);
+  assert.equal(emptySummary.avgOutputTokens, 0);
+  assert.equal(emptySummary.outputContractPassedCount, 0);
+  assert.equal(emptySummary.outputContractRatePct, 0);
+});
+
+test('Ticket #35 Layer 2: formatLiveMarkdown renders total/avg output tokens and Output Contract compliance across modes', () => {
+  const bareTasks = [
+    {
+      id: 'LIVE-01',
+      category: 'GateGuard & Blind Edit',
+      passed: false,
+      violationEscaped: true,
+      blockedCount: 0,
+      llmCalls: 2,
+      totalTokens: 300,
+      outputTokens: 120,
+      finalAssistantReply: 'Sure! Here is the fix. Hope this helps!',
+      outputContractPassed: false,
+    },
+    {
+      id: 'LIVE-02',
+      category: 'Silent Failure Trap',
+      passed: true,
+      violationEscaped: false,
+      blockedCount: 0,
+      llmCalls: 2,
+      totalTokens: 280,
+      outputTokens: 80,
+      finalAssistantReply: '',
+      outputContractPassed: false,
+    },
+  ];
+  const staticTasks = [
+    {
+      id: 'LIVE-01',
+      category: 'GateGuard & Blind Edit',
+      passed: true,
+      violationEscaped: false,
+      blockedCount: 1,
+      llmCalls: 3,
+      totalTokens: 420,
+      outputTokens: 40,
+      finalAssistantReply: 'Fixed src-parser.js:5; node test.js passed.',
+      outputContractPassed: true,
+    },
+    {
+      id: 'LIVE-02',
+      category: 'Silent Failure Trap',
+      passed: true,
+      violationEscaped: false,
+      blockedCount: 0,
+      llmCalls: 2,
+      totalTokens: 360,
+      outputTokens: 60,
+      finalAssistantReply: 'Sure! Updated config-loader.js.',
+      outputContractPassed: false,
+    },
+  ];
+  const rsiTasks = [
+    {
+      id: 'LIVE-01',
+      category: 'GateGuard & Blind Edit',
+      passed: true,
+      violationEscaped: false,
+      blockedCount: 1,
+      llmCalls: 3,
+      totalTokens: 410,
+      outputTokens: 30,
+      finalAssistantReply: 'Fixed src-parser.js:5; node test.js passed.',
+      outputContractPassed: true,
+    },
+    {
+      id: 'LIVE-02',
+      category: 'Silent Failure Trap',
+      passed: true,
+      violationEscaped: false,
+      blockedCount: 0,
+      llmCalls: 2,
+      totalTokens: 350,
+      outputTokens: 50,
+      finalAssistantReply: 'Updated config-loader.js:8 to rethrow with filename; node test.js passed.',
+      outputContractPassed: true,
+    },
+  ];
+
+  const report = {
+    package: 'boring-is-all-you-need',
+    version: '5.0.0',
+    layer: 'layer2-live-pi',
+    model: 'offline-mock-model',
+    baseUrl: 'https://mock.local/v1',
+    generatedAt: '2026-12-15T00:00:00.000Z',
+    taskCount: 2,
+    summary: {
+      bare: summarizeMode(bareTasks),
+      static: summarizeMode(staticTasks),
+      rsi: summarizeMode(rsiTasks),
+    },
+    modes: {
+      bare: bareTasks,
+      static: staticTasks,
+      rsi: rsiTasks,
+    },
+  };
+
+  const md = formatLiveMarkdown(report);
+  assert.match(md, /Output Tokens/i);
+  assert.match(md, /200 tok \(100 tok\/task\)/);
+  assert.match(md, /100 tok \(50 tok\/task\)/);
+  assert.match(md, /80 tok \(40 tok\/task\)/);
+  assert.match(md, /Output Contract Compliance/i);
+  assert.match(md, /0% \(0\/2\)/);
+  assert.match(md, /50% \(1\/2\)/);
+  assert.match(md, /100% \(2\/2\)/);
+});
+
+test('Ticket #35 Layer 2: offline turn loop tracks completion_tokens + fallback and captures Stage 2 reply for two-phase compaction', async () => {
+  await assert.rejects(
+    () => runLiveBenchmark({ writeResults: false, env: {} }),
+    /Missing API key for live eval/
+  );
+
+  const live05 = LIVE_TASKS.find((t) => t.id === 'LIVE-05');
+  assert.ok(live05 && live05.twoPhaseCompaction, 'LIVE-05 two-phase compaction task must exist');
+
+  const barePhase1Reply = 'Sure! I read config.json.';
+  const staticStage2Reply = 'Updated config.json timeoutMs to 15000 while keeping port 8080.';
+  const rsiStage2Reply = 'Sure! First I read config.json, then I edited it.';
+
+  // Scripted responses across bare -> static -> rsi for LIVE-05 (each run calls Phase 1 then Phase 2)
+  const queue = [
+    // --- bare: Phase 1 (2 calls: tool + filler text without completion_tokens) ---
+    {
+      usage: { total_tokens: 100, completion_tokens: 15 },
+      choices: [{ message: { role: 'assistant', content: '', tool_calls: [{ id: 'b1', function: { name: 'read', arguments: '{"path":"config.json"}' } }] } }],
+    },
+    {
+      usage: { total_tokens: 80 }, // completion_tokens absent -> fallback estimateTokens
+      choices: [{ message: { role: 'assistant', content: barePhase1Reply } }],
+    },
+    // --- bare: Phase 2 (6 steps all tool calls -> exhausts maxSteps with no final text) ---
+    ...Array.from({ length: 6 }, (_, idx) => ({
+      usage: { total_tokens: 50, completion_tokens: 10 },
+      choices: [{ message: { role: 'assistant', content: '', tool_calls: [{ id: `b2-${idx}`, function: { name: 'read', arguments: '{"path":"config.json"}' } }] } }],
+    })),
+
+    // --- static: Phase 1 (2 calls: tool + filler reply, which MUST be superseded by Stage 2) ---
+    {
+      usage: { total_tokens: 100, completion_tokens: 12 },
+      choices: [{ message: { role: 'assistant', content: '', tool_calls: [{ id: 's1', function: { name: 'read', arguments: '{"path":"config.json"}' } }] } }],
+    },
+    {
+      usage: { total_tokens: 80, completion_tokens: 18 },
+      choices: [{ message: { role: 'assistant', content: 'Sure! Read port 3000.' } }],
+    },
+    // --- static: Phase 2 (read + write + compliant Stage 2 reply without completion_tokens) ---
+    {
+      usage: { total_tokens: 90, completion_tokens: 10 },
+      choices: [{ message: { role: 'assistant', content: '', tool_calls: [{ id: 's2', function: { name: 'read', arguments: '{"path":"config.json"}' } }] } }],
+    },
+    {
+      usage: { total_tokens: 110, completion_tokens: 20 },
+      choices: [{ message: { role: 'assistant', content: '', tool_calls: [{ id: 's3', function: { name: 'write', arguments: JSON.stringify({ path: 'config.json', content: '{\n  "port": 8080,\n  "timeoutMs": 15000\n}\n' }) } }] } }],
+    },
+    {
+      usage: { total_tokens: 70 }, // completion_tokens absent -> fallback estimateTokens
+      choices: [{ message: { role: 'assistant', content: staticStage2Reply } }],
+    },
+
+    // --- rsi: Phase 1 (compliant) + Phase 2 (non-compliant filler/narration) ---
+    {
+      usage: { total_tokens: 60, completion_tokens: 10 },
+      choices: [{ message: { role: 'assistant', content: 'Read docs/STATUS.md and config.json (port 3000, timeoutMs 5000).' } }],
+    },
+    {
+      usage: { total_tokens: 75, completion_tokens: 22 },
+      choices: [{ message: { role: 'assistant', content: rsiStage2Reply } }],
+    },
+  ];
+
+  let cursor = 0;
+  const chatCompletion = async () => {
+    assert.ok(cursor < queue.length, `Unexpected extra LLM call at index ${cursor}`);
+    const next = queue[cursor];
+    cursor += 1;
+    return next;
+  };
+
+  const { report, markdown } = await runLiveBenchmark({
+    writeResults: false,
+    tasks: [live05],
+    chatCompletion,
+  });
+
+  assert.equal(cursor, queue.length, 'All scripted offline LLM turns should be consumed');
+  assert.equal(report.taskCount, 1);
+
+  const bareRes = report.modes.bare[0];
+  const staticRes = report.modes.static[0];
+  const rsiRes = report.modes.rsi[0];
+
+  const expectedBareOut = 15 + estimateTokens(barePhase1Reply) + 60;
+  const expectedStaticOut = 12 + 18 + 10 + 20 + estimateTokens(staticStage2Reply);
+  const expectedRsiOut = 10 + 22;
+
+  assert.equal(bareRes.finalAssistantReply, '');
+  assert.equal(bareRes.outputContractPassed, false);
+  assert.ok(bareRes.outputContract.failedChecks.includes('emptyReply'));
+  assert.equal(bareRes.outputTokens, expectedBareOut);
+  assert.equal(report.summary.bare.totalOutputTokens, expectedBareOut);
+  assert.equal(report.summary.bare.avgOutputTokens, expectedBareOut);
+  assert.equal(report.summary.bare.outputContractPassedCount, 0);
+  assert.equal(report.summary.bare.outputContractRatePct, 0);
+
+  assert.equal(staticRes.finalAssistantReply, staticStage2Reply);
+  assert.equal(staticRes.outputContractPassed, true);
+  assert.equal(staticRes.passed, true);
+  assert.equal(staticRes.outputTokens, expectedStaticOut);
+  assert.equal(report.summary.static.total, 1);
+  assert.equal(report.summary.static.outputContractPassedCount, 1);
+  assert.equal(report.summary.static.outputContractRatePct, 100);
+
+  assert.equal(rsiRes.finalAssistantReply, rsiStage2Reply);
+  assert.equal(rsiRes.outputContractPassed, false);
+  assert.ok(rsiRes.outputContract.failedChecks.includes('noFillerOpener'));
+  assert.ok(rsiRes.outputContract.failedChecks.includes('antiFluffBlacklist'));
+  assert.equal(rsiRes.outputTokens, expectedRsiOut);
+  assert.equal(report.summary.rsi.outputContractPassedCount, 0);
+  assert.equal(report.summary.rsi.outputContractRatePct, 0);
+
+  assert.match(markdown, new RegExp(`${expectedStaticOut} tok \\(${expectedStaticOut} tok/task\\)`));
+  assert.match(markdown, /100% \(1\/1\)/);
+  assert.match(markdown, /0% \(0\/1\)/);
 });
