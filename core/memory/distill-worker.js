@@ -413,11 +413,12 @@ function buildAntiRecursionEnv(baseEnv = process.env) {
 /**
  * Tokenize a command template string supporting single/double quotes without shell evaluation.
  */
-function tokenizeCommandTemplate(template) {
+function tokenizeCommandTemplate(template, platform = process.platform) {
   const tokens = [];
   let current = '';
   let quote = null;
   let escaped = false;
+  const isWin = platform === 'win32';
   const str = String(template || '').trim();
 
   for (let i = 0; i < str.length; i += 1) {
@@ -428,6 +429,15 @@ function tokenizeCommandTemplate(template) {
       continue;
     }
     if (ch === '\\' && quote !== "'") {
+      if (isWin) {
+        const next = str[i + 1];
+        if (next === '"') {
+          escaped = true;
+          continue;
+        }
+        current += ch;
+        continue;
+      }
       escaped = true;
       continue;
     }
@@ -512,11 +522,13 @@ async function runCommandDriver(inputPackage, config, options = {}) {
       let stderr = '';
       let settled = false;
       let timedOut = false;
+      let timer = null;
+      let killTimer = null;
 
       const finish = (result) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         if (killTimer) clearTimeout(killTimer);
         resolve(result);
       };
@@ -542,8 +554,7 @@ async function runCommandDriver(inputPackage, config, options = {}) {
         return;
       }
 
-      let killTimer = null;
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         timedOut = true;
         try {
           child.kill('SIGTERM');

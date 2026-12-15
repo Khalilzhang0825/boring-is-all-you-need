@@ -613,10 +613,14 @@ test('Repair #8: H13 default check-only mode reports formatting warnings for JS,
   fs.writeFileSync(goFile, 'package main\nfunc main(){}\n', 'utf8');
   fs.writeFileSync(pyFile, 'x=1\n', 'utf8');
 
+  const basePathVal = process.env.PATH || process.env.Path || '';
   const checkEnv = {
     ...process.env,
-    PATH: `${pathBin}${path.delimiter}${process.env.PATH || ''}`,
+    PATH: `${pathBin}${path.delimiter}${basePathVal}`,
   };
+  if (process.platform === 'win32') {
+    delete checkEnv.Path;
+  }
   delete checkEnv.HARNESS_AUTO_FORMAT;
 
   // 1. Default check-only mode reports warnings for JS, Go, and Python WITHOUT modifying any file
@@ -633,9 +637,13 @@ test('Repair #8: H13 default check-only mode reports formatting warnings for JS,
   assert.equal(fs.readFileSync(pyFile, 'utf8'), 'x=1\n', 'check-only must not mutate Python file');
 
   // 2. Python falls back to black --check when ruff is unavailable
+  const blackEnv = { ...process.env, PATH: blackOnlyBin };
+  if (process.platform === 'win32') {
+    delete blackEnv.Path;
+  }
   const blackCheckRes = runStopGuards(
     { cwd: proj, stopIteration: 1 },
-    { state: { editedFiles: [pyFile] }, env: { ...process.env, PATH: blackOnlyBin } }
+    { state: { editedFiles: [pyFile] }, env: blackEnv }
   );
   assert.ok(blackCheckRes.warnings.some((w) => w.includes('[H13/format]') && w.includes('black --check')), `expected black --check warning, got ${JSON.stringify(blackCheckRes.warnings)}`);
   assert.equal(fs.readFileSync(pyFile, 'utf8'), 'x=1\n', 'black --check must not mutate Python file');
@@ -1855,4 +1863,40 @@ test('Round 3 Risk R3-4: secrets.js redacts multi-line YAML +/indentation indica
   assert.equal(redactedPem.includes('MIIEpAIBAAKCAQEA'), false, 'encrypted PEM base64 line 1 after RFC 1421 blank line must be redacted');
   assert.equal(redactedPem.includes('QWERTYUIOPASDFGH'), false, 'encrypted PEM base64 line 2 after RFC 1421 blank line must be redacted');
   assert.ok(redactedPem.includes('Normal trailing paragraph remains visible.'), 'unrelated text after next blank line should be preserved');
+});
+
+test('Windows CI portability: tokenizeCommandTemplate preserves Windows backslashes and runCommandDriver handles sync spawn throw without TDZ', async () => {
+  const worker = require(path.join(REPO_ROOT, 'core', 'memory', 'distill-worker'));
+  const winTokens = worker.tokenizeCommandTemplate(
+    '"C:\\hostedtoolcache\\windows\\node\\20.20.2\\x64\\node.exe" "D:\\a\\script.js" --msg "hello \\"world\\""',
+    'win32'
+  );
+  assert.deepEqual(winTokens, [
+    'C:\\hostedtoolcache\\windows\\node\\20.20.2\\x64\\node.exe',
+    'D:\\a\\script.js',
+    '--msg',
+    'hello "world"',
+  ]);
+
+  const unquotedWin = worker.tokenizeCommandTemplate(
+    'C:\\hostedtoolcache\\windows\\node\\20.20.2\\x64\\node.exe D:\\a\\script.js',
+    'win32'
+  );
+  assert.deepEqual(unquotedWin, [
+    'C:\\hostedtoolcache\\windows\\node\\20.20.2\\x64\\node.exe',
+    'D:\\a\\script.js',
+  ]);
+
+  const res = await worker.runCommandDriver(
+    { promptText: 'test' },
+    { command: { executable: 'fake-cmd', args: [] }, timeoutMs: 1000 },
+    {
+      spawnImpl: () => {
+        throw new Error('sync spawn boom');
+      },
+    }
+  );
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'COMMAND_SPAWN_ERROR');
+  assert.match(res.error, /sync spawn boom/);
 });

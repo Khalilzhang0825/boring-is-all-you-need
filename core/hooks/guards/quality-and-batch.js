@@ -204,11 +204,35 @@ function findLocalNodeBin(startDir, binName) {
   return findNearestUpward(startDir, path.join('node_modules', '.bin', file));
 }
 
+function resolveWin32Command(cmd, childEnv) {
+  const raw = String(cmd || '');
+  if (process.platform !== 'win32' || !raw || /[\\/]/.test(raw) || /\.(exe|cmd|bat|com)$/i.test(raw)) {
+    return raw;
+  }
+  const pathEntries = [];
+  for (const [k, v] of Object.entries(childEnv || {})) {
+    if (k.toLowerCase() === 'path' && v) {
+      pathEntries.push(...String(v).split(path.delimiter).filter(Boolean));
+    }
+  }
+  const exts = ['.exe', '.cmd', '.bat'];
+  for (const dir of pathEntries) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, `${raw}${ext}`);
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return raw;
+}
+
 function tryExecQuiet(cmd, args, cwd, timeoutMs, env = process.env) {
   try {
-    const useCmdShell = process.platform === 'win32' && /\.cmd$/i.test(String(cmd));
     const childEnv = env && (env.PATH || env.Path) ? env : { ...process.env, ...(env || {}) };
-    const stdout = execFileSync(cmd, args, {
+    const resolvedCmd = resolveWin32Command(cmd, childEnv);
+    const useCmdShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(String(resolvedCmd));
+    const stdout = execFileSync(resolvedCmd, args, {
       cwd,
       env: childEnv,
       timeout: timeoutMs,
