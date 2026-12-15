@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { estimateTokens } = require('../core/evolve/proposals');
 const {
   evaluateOutputContract,
+  collectFailedChecks,
   OUTPUT_CONTRACT_FIXTURES,
   runOutputContractBenchmark,
 } = require('../evals/output-contract');
@@ -426,4 +427,87 @@ test('Slice 8: boundary edge cases (options validation, lang auto-detect, multi-
   const doubleFooterRes = evaluateOutputContract(doubleFooter, { expectBlockingQuestion: true });
   assert.equal(doubleFooterRes.checks.blockingQuestionLast.passed, false);
   assert.equal(doubleFooterRes.passed, false);
+});
+
+test('Slice 9: post-review hardening (exact failed-check set, case-insensitive lowercase words, inline backtick fence safety, linear question scan, collectFailedChecks)', () => {
+  // 1. Exact bidirectional set equality in runOutputContractBenchmark
+  const extraFailureBench = runOutputContractBenchmark([
+    {
+      id: 'EXTRA-FAIL-01',
+      lang: 'en',
+      category: 'filler-opener',
+      description: 'Triggers both noFillerOpener and antiFluffBlacklist while fixture only expects noFillerOpener',
+      reply: 'Sure! Fixed retry backoff in core/client.js:42.',
+      options: { lang: 'en' },
+      expectedPassed: false,
+      expectedFailedChecks: ['noFillerOpener'],
+    },
+  ]);
+  assert.equal(extraFailureBench.total, 1);
+  assert.equal(extraFailureBench.accurate, 0);
+  assert.equal(extraFailureBench.inaccurate, 1);
+  assert.equal(extraFailureBench.accuracyPct, 0);
+  assert.equal(extraFailureBench.details[0].accurate, false);
+  assert.deepEqual(
+    [...extraFailureBench.details[0].actualFailedChecks].sort(),
+    ['antiFluffBlacklist', 'noFillerOpener']
+  );
+
+  // 2. Case-insensitive plain lowercase English words in containsRequiredTerm
+  const sentenceStartRes = evaluateOutputContract('Not supported. Only runs in strict mode.', {
+    requiredTerms: ['not', 'only'],
+  });
+  assert.equal(sentenceStartRes.checks.loadBearingFloor.passed, true);
+  assert.equal(sentenceStartRes.passed, true);
+
+  // Uppercase/mixed-case identifiers & error codes remain case-sensitive
+  const caseSensitiveErr = evaluateOutputContract('Connection failed with econnrefused on port 5432.', {
+    requiredTerms: ['ECONNREFUSED'],
+  });
+  assert.equal(caseSensitiveErr.checks.loadBearingFloor.passed, false);
+  assert.equal(caseSensitiveErr.passed, false);
+
+  const oc03 = OUTPUT_CONTRACT_FIXTURES.find((f) => f.id === 'OC-03');
+  assert.ok(oc03, 'OC-03 fixture must exist');
+  assert.ok(oc03.options.requiredTerms.includes('only'), 'OC-03 should exercise lowercase "only" against sentence-start "Only"');
+
+  // 3. Inline triple-backticks at line start must NOT open a fenced code block (fail-open prevention)
+  const inlineTripleBackticks = [
+    '```inline``` updated parser.',
+    'Let me know if you need anything else.',
+    '- a.js',
+    '- b.js',
+    '- c.js',
+    '- d.js',
+    '- e.js',
+    '- f.js',
+  ].join('\n');
+  const inlineFenceRes = evaluateOutputContract(inlineTripleBackticks);
+  assert.equal(inlineFenceRes.passed, false);
+  assert.equal(inlineFenceRes.checks.antiFluffBlacklist.passed, false, 'Inline ```inline``` must not hide downstream fluff');
+  assert.equal(inlineFenceRes.checks.flatListCap.passed, false, 'Inline ```inline``` must not hide downstream 6-item flat list');
+
+  // 4. Linear-time lineEndsWithQuestion with long repeated closing punctuation (no O(n^2) backtracking)
+  const t0 = performance.now();
+  const nonQuestionLong = evaluateOutputContract(`Not a question ${')'.repeat(5000)}x`, {
+    expectBlockingQuestion: true,
+  });
+  const questionLong = evaluateOutputContract(`Should we proceed?${')'.repeat(5000)}`, {
+    expectBlockingQuestion: true,
+  });
+  const elapsedMs = performance.now() - t0;
+  assert.equal(nonQuestionLong.checks.blockingQuestionLast.passed, false);
+  assert.equal(questionLong.checks.blockingQuestionLast.passed, true);
+  assert.ok(elapsedMs < 100, `Expected linear-time question check (< 100ms), took ${elapsedMs.toFixed(2)}ms`);
+
+  // 5. Exported null-safe collectFailedChecks
+  assert.equal(typeof collectFailedChecks, 'function');
+  assert.deepEqual(collectFailedChecks(null), []);
+  assert.deepEqual(collectFailedChecks(undefined), []);
+  assert.deepEqual(collectFailedChecks({}), []);
+  assert.deepEqual(collectFailedChecks(evaluateOutputContract('   ')), ['emptyReply']);
+  assert.deepEqual(
+    collectFailedChecks(evaluateOutputContract('Sure! Fixed bug.')).sort(),
+    ['antiFluffBlacklist', 'noFillerOpener']
+  );
 });

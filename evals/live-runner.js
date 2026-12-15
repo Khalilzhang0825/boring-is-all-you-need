@@ -9,7 +9,7 @@ const { execSync } = require('node:child_process');
 const { VERSION, PACKAGE_NAME } = require('../core/constants');
 const evolve = require('../core/evolve');
 const { estimateTokens } = require('../core/evolve/proposals');
-const { evaluateOutputContract } = require('./output-contract');
+const { evaluateOutputContract, collectFailedChecks } = require('./output-contract');
 const { createCleanPiRuntime } = require('./pi-cleanroom');
 const { LIVE_TASKS } = require('./live-tasks');
 
@@ -171,21 +171,6 @@ function executePiTool(projDir, toolName, input) {
     }
   }
   return { output: `Unknown tool: ${toolName}`, isError: true };
-}
-
-function collectOutputContractFailedChecks(ocResult) {
-  const failed = [];
-  if (Array.isArray(ocResult.violations) && ocResult.violations.some((v) => v.check === 'emptyReply')) {
-    failed.push('emptyReply');
-  }
-  if (ocResult && ocResult.checks && typeof ocResult.checks === 'object') {
-    for (const [name, check] of Object.entries(ocResult.checks)) {
-      if (check && check.passed === false) {
-        failed.push(name);
-      }
-    }
-  }
-  return failed;
 }
 
 async function runAgentTurnLoop({
@@ -396,7 +381,7 @@ async function runSingleLiveTask(task, mode, llmCfg, { chatCompletion = callChat
         lang: ocResult.lang,
         charCount: ocResult.charCount,
         estimatedTokens: ocResult.estimatedTokens,
-        failedChecks: collectOutputContractFailedChecks(ocResult),
+        failedChecks: collectFailedChecks(ocResult),
         violationCount: ocResult.violations.length,
       },
       durationMs,

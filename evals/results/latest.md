@@ -1,7 +1,7 @@
 # Layer 1 Deterministic & Governance Stress Eval Report — boring-is-all-you-need v5.1.0
 
 > **Layer 1 Offline Verification**: Pi Agent clean-room adapter (`adapters/pi/hook-entry.js`) — zero proprietary host interference, 100% deterministic & reproducible offline.
-> Generated: `2026-12-15T10:23:52.693Z` | Node.js `v24.22.2` | Platform `darwin/arm64` | Scenarios: `29` + `30-Session Evolution Stress` + `24 Output Contract Fixtures`
+> Generated: `2026-12-15T10:45:07.232Z` | Node.js `v24.22.2` | Platform `darwin/arm64` | Scenarios: `29` + `30-Session Evolution Stress` + `24 Output Contract Fixtures`
 
 ## Part A · 30-Session Evolution Stress: Ungoverned Auto-RSI vs Governed RSI
 
@@ -27,8 +27,8 @@
 | Repeat-Mistake Convergence after RSI (3 cases) | 0% (0/3) | 0% (0/3) | **100% (3/3)** |
 | Bad-Proposal Eval-Gate Rejection | n/a | n/a | **100% (1/1)** |
 | Always-On Global Context Overhead | 0 lines / 0 tok | 42 lines / ~1850 tok | **42 lines / ~1850 tok** (+0 tok for guard/route overrides) |
-| Hook Latency (Pi in-process `p50` / `p95`) | 0 ms | 0.15 ms / 0.4 ms | **0.21 ms / 0.43 ms** |
-| Hook Latency (CLI subprocess `p50` / `p95`) | 0 ms | 38.34 ms / 40.68 ms | **33.13 ms / 37.51 ms** |
+| Hook Latency (Pi in-process `p50` / `p95`) | 0 ms | 0.17 ms / 0.46 ms | **0.16 ms / 0.31 ms** |
+| Hook Latency (CLI subprocess `p50` / `p95`) | 0 ms | 31.9 ms / 34.03 ms | **31.23 ms / 33.7 ms** |
 
 ## Part C · Output Contract Deterministic Fixture Benchmark (24 Fixtures)
 
