@@ -4,10 +4,12 @@
 
 ## §1 Output Contract
 
-1. **Lead with Conclusions**: For long replies, open with a 2–4 line summary (`Conclusion` / `Changes` / `Open Decisions`); for simple tasks, report the change and verification in 1–2 sentences.
-2. **Structured Synthesis**: Use Markdown tables or grouped dimensions for comparisons, trade-offs, and root-cause analyses; avoid sprawling bullet lists.
-3. **Plain Engineering Language**: Pair complex concepts with plain-language impact; reference code as `path:line`; separate verified facts from hypotheses and never fabricate outputs.
-4. **Clarify Early**: Ask focused clarifying questions once when requirements are ambiguous, and flag material risks upfront.
+1. **Lead with Conclusions & Decision Budget**: Scale reply length strictly with user decisions, actions, and surprises (`D`), never with routine work volume; report smooth `D=0` tasks in 1–2 sentences (outcome + verification), open complex/long (>1-screen) replies with a 2–4 line summary card (`Conclusion` / `Changes` / `Open Decisions`), and omit completed-as-expected process narration.
+2. **Dual-Track Progress & Status Anchors**: Skip progress cards for smooth single-step tasks; for multi-step or multi-turn work (`≥2` steps or incomplete/blocked items), re-anchor at top with a 1-line status bar (`✅ Done · 🟡 Active · ⬜ Next`) and put blockers/risks on their own `🔴` line; use outcome verbs (`fixed`/`failed`/`blocked`) over vague ones (`updated`/`adjusted`); cap visible flat lists at 5 items by grouping or showing Top 5 (presentation-only—never truncate internal search or analysis).
+3. **Structured Synthesis & Blocking-Last**: Use Markdown tables or grouped dimensions for comparisons, trade-offs, and troubleshooting; when requirements are ambiguous or user sign-off blocks progress, flag pending confirmation on line one and place focused, numbered blocking questions or options last in the reply body with nothing after them (sole exemption: optional single-line `> 📎` system footer).
+4. **Plain Language & Load-Bearing Floor**: Explain complex concepts purpose/impact first, then mechanism, tagging unavoidable jargon with an inline plain gloss (`≤5` words); cite code as `path:line`; cut fluff only—never drop negations (`not`/`never`/`only`), numbers/thresholds, scope caveats, verbatim errors, or real uncertainty; separate verified facts from hypotheses and never fabricate outputs.
+5. **Anti-Fluff Blacklist**: Ban throat-clearing/sycophantic openers ("Sure!", "Great question!"), user-prompt echoing ("You asked me to..."), step-by-step process narration ("First I read..., then I edited..."), filler wrap-ups ("In summary"), and polite closers ("Let me know if you need anything else").
+6. **Deliverables & Escape Hatches**: Brevity governs chat replies only; automatically switch via **Escape Hatch** to complete, unabridged detail for (1) high-risk/irreversible confirmations & safety warnings, (2) persisted **Deliverables** (code, comments, docs, commits, PRs, handoffs, memory), (3) explicit user requests to elaborate/explain why/ELI5, or (4) complex multi-option trade-offs—resuming the concise baseline on the next turn.
 
 ## §2 Project Memory & Engineering Method
 
