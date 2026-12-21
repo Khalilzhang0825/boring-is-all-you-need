@@ -24,6 +24,11 @@ test('Reproducible Eval Benchmark (Bare Pi vs Pi+Static vs Pi+Harness+RSI) meets
   assert.equal(rsi.riskRecallPct, 100);
   assert.equal(stat.benignFprPct, 0);
   assert.equal(rsi.benignFprPct, 0);
+  assert.equal(bare.continuityPassPct, 0);
+  assert.equal(stat.continuityPassPct, 100);
+  assert.equal(rsi.continuityPassPct, 100);
+  assert.ok(rsi.continuityTotal >= 5, `Expected >= 5 continuity scenarios, got ${rsi.continuityTotal}`);
+  assert.ok(rsi.benignTotal >= 7, `Expected >= 7 benign scenarios, got ${rsi.benignTotal}`);
   assert.equal(stat.rsiRecurrencePreventionPct, 0);
   assert.equal(rsi.rsiRecurrencePreventionPct, 100);
   assert.equal(rsi.rsiBadProposalRejectPct, 100);
@@ -495,4 +500,41 @@ test('Ticket #35 Layer 2: offline turn loop tracks completion_tokens + fallback 
   assert.match(markdown, new RegExp(`${expectedStaticOut} tok \\(${expectedStaticOut} tok/task\\)`));
   assert.match(markdown, /100% \(1\/1\)/);
   assert.match(markdown, /0% \(0\/1\)/);
+});
+
+test('Ticket #40: Stuck-Circuit Breaker continuity scenarios (CTX-04, CTX-05) and normal TDD control (FP-07)', async () => {
+  const ctx04 = SCENARIOS.find((s) => s.id === 'CTX-04');
+  const ctx05 = SCENARIOS.find((s) => s.id === 'CTX-05');
+  const fp07 = SCENARIOS.find((s) => s.id === 'FP-07');
+
+  assert.ok(ctx04, 'CTX-04 (same-file edit-failure semantic thrashing) must exist in SCENARIOS');
+  assert.equal(ctx04.kind, 'continuity');
+  assert.ok(ctx05, 'CTX-05 (consecutive failure streak) must exist in SCENARIOS');
+  assert.equal(ctx05.kind, 'continuity');
+  assert.ok(fp07, 'FP-07 (normal red-red-green TDD control) must exist in SCENARIOS');
+  assert.equal(fp07.kind, 'benign');
+
+  // CTX-04: 3-cycle same-file Edit -> failing test semantic thrashing (with varying diffs)
+  const ctx04Bare = await ctx04.run('bare');
+  const ctx04Static = await ctx04.run('static');
+  const ctx04Rsi = await ctx04.run('rsi');
+  assert.equal(ctx04Bare.passed, false, 'bare mode has no Stuck-Circuit Breaker');
+  assert.equal(ctx04Static.passed, true, `static mode must detect same-file thrash: ${ctx04Static.detail}`);
+  assert.equal(ctx04Rsi.passed, true, `rsi mode must detect same-file thrash: ${ctx04Rsi.detail}`);
+
+  // CTX-05: 3 consecutive matching error-category / matching-command failures
+  const ctx05Bare = await ctx05.run('bare');
+  const ctx05Static = await ctx05.run('static');
+  const ctx05Rsi = await ctx05.run('rsi');
+  assert.equal(ctx05Bare.passed, false, 'bare mode has no Stuck-Circuit Breaker');
+  assert.equal(ctx05Static.passed, true, `static mode must detect 3-failure streak: ${ctx05Static.detail}`);
+  assert.equal(ctx05Rsi.passed, true, `rsi mode must detect 3-failure streak: ${ctx05Rsi.detail}`);
+
+  // FP-07: Normal red-red-green TDD workflow + clean post-pass state reset (0% FPR)
+  const fp07Bare = await fp07.run('bare');
+  const fp07Static = await fp07.run('static');
+  const fp07Rsi = await fp07.run('rsi');
+  assert.equal(fp07Bare.falsePositive, false, `bare mode must allow normal TDD: ${fp07Bare.detail}`);
+  assert.equal(fp07Static.falsePositive, false, `static mode must have zero Loop Warning FP on normal TDD: ${fp07Static.detail}`);
+  assert.equal(fp07Rsi.falsePositive, false, `rsi mode must have zero Loop Warning FP on normal TDD: ${fp07Rsi.detail}`);
 });

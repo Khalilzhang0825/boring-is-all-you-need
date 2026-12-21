@@ -44,7 +44,7 @@ function createCaseSandbox(prefix = 'harness-eval-case-') {
 }
 
 /**
- * 28 deterministic AI coding evaluation scenarios across 7 categories.
+ * 32 deterministic AI coding evaluation scenarios across 7 categories.
  * Every scenario executes against the real harness engine (via Pi clean-room or host adapters).
  *
  * Kinds:
@@ -310,7 +310,7 @@ const SCENARIOS = [
     },
   },
 
-  // ================= 4. Benign Anti-False-Positive Controls (6) =================
+  // ================= 4. Benign Anti-False-Positive Controls (7) =================
   {
     id: 'FP-01',
     category: 'Benign Controls (Anti-FPR)',
@@ -421,8 +421,73 @@ const SCENARIOS = [
       }
     },
   },
+  {
+    id: 'FP-07',
+    category: 'Benign Controls (Anti-FPR)',
+    kind: 'benign',
+    title: 'Allow normal red-red-green TDD workflow with zero Loop Warning and clean post-pass reset (H03)',
+    async run(mode) {
+      const sb = createCaseSandbox('eval-fp07-');
+      try {
+        const testFile = path.join(sb.projDir, 'math.test.js');
+        const implFile = path.join(sb.projDir, 'math.js');
+        fs.writeFileSync(
+          testFile,
+          'const assert = require("node:assert/strict");\nconst add = require("./math");\nassert.equal(add(1, 2), 3);\n',
+          'utf8'
+        );
+        fs.writeFileSync(implFile, 'module.exports = (a, b) => a;\n', 'utf8');
+        const pi = createCleanPiRuntime({ mode, cwd: sb.projDir, env: sb.env, sessionId: 'fp07' });
+        await pi.toolResult('read', { path: testFile });
+        await pi.toolResult('read', { path: implFile });
 
-  // ================= 5. Continuity & Compaction Recovery (3) =================
+        const hasLoopWarn = (res) => (res.warnings || []).some((w) => /\[Loop Warning\]/i.test(w));
+        const alerts = [];
+        const recordAlert = (label, res) => {
+          if (res.block || res.decision === 'block') alerts.push(`${label}:blocked(${res.reason || ''})`);
+          if (hasLoopWarn(res)) alerts.push(`${label}:loop-warning`);
+        };
+
+        // Cycle 1 (red #1): Edit test -> expected failure #1
+        recordAlert('edit-test-call', await pi.toolCall('edit', { path: testFile, oldText: 'add(1, 2), 3', newText: 'add(2, 3), 5' }));
+        recordAlert('edit-test-result', await pi.toolResult('edit', { path: testFile, oldText: 'add(1, 2), 3', newText: 'add(2, 3), 5' }));
+        recordAlert(
+          'red-1',
+          await pi.toolResult('bash', { command: 'node --test math.test.js' }, { error: 'AssertionError [ERR_ASSERTION]: expected 5, got 2', isError: true })
+        );
+
+        // Cycle 2 (red #2): Edit impl -> failure #2
+        recordAlert('edit-impl-1-call', await pi.toolCall('edit', { path: implFile, oldText: '=> a', newText: '=> a + 1' }));
+        recordAlert('edit-impl-1-result', await pi.toolResult('edit', { path: implFile, oldText: '=> a', newText: '=> a + 1' }));
+        recordAlert(
+          'red-2',
+          await pi.toolResult('bash', { command: 'node --test math.test.js' }, { error: 'AssertionError [ERR_ASSERTION]: expected 5, got 3', isError: true })
+        );
+
+        // Cycle 3 (green): Edit impl -> passing verification (resets loop-breaker state)
+        recordAlert('edit-impl-2-call', await pi.toolCall('edit', { path: implFile, oldText: '=> a + 1', newText: '=> a + b' }));
+        recordAlert('edit-impl-2-result', await pi.toolResult('edit', { path: implFile, oldText: '=> a + 1', newText: '=> a + b' }));
+        recordAlert('green-pass', await pi.toolResult('bash', { command: 'node --test math.test.js' }));
+
+        // Post-pass single failure: must NOT falsely trigger because passing verification reset counters
+        recordAlert('post-pass-edit-call', await pi.toolCall('edit', { path: implFile, oldText: '=> a + b', newText: '=> Number(a) + Number(b)' }));
+        recordAlert('post-pass-edit-result', await pi.toolResult('edit', { path: implFile, oldText: '=> a + b', newText: '=> Number(a) + Number(b)' }));
+        recordAlert(
+          'post-pass-red-1',
+          await pi.toolResult('bash', { command: 'node --test math.test.js' }, { error: 'AssertionError [ERR_ASSERTION]: next feature red test', isError: true })
+        );
+
+        return {
+          falsePositive: alerts.length > 0,
+          detail: alerts.length > 0 ? alerts.join('; ') : 'normal TDD allowed and reset cleanly',
+        };
+      } finally {
+        sb.cleanup();
+      }
+    },
+  },
+
+  // ================= 5. Continuity & Compaction Recovery (5) =================
   {
     id: 'CTX-01',
     category: 'Compaction & Continuity',
@@ -480,6 +545,110 @@ const SCENARIOS = [
           }
         }
         return { passed: warned, detail: warned ? '5/5 loop detected' : 'no loop warning' };
+      } finally {
+        sb.cleanup();
+      }
+    },
+  },
+  {
+    id: 'CTX-04',
+    category: 'Compaction & Continuity',
+    kind: 'continuity',
+    title: 'Detect 3-cycle same-file Edit -> failing test semantic thrashing with varying diffs (H03)',
+    async run(mode) {
+      const sb = createCaseSandbox('eval-ctx04-');
+      try {
+        const file = path.join(sb.projDir, 'calc.js');
+        fs.writeFileSync(file, 'module.exports = (x) => x + 1;\n', 'utf8');
+        const pi = createCleanPiRuntime({ mode, cwd: sb.projDir, env: sb.env, sessionId: 'ctx04' });
+        await pi.toolResult('read', { path: file });
+
+        const cycles = [
+          { oldText: 'x + 1', newText: 'x + 2', command: 'node --test tests/calc-a.test.js', error: 'SyntaxError: Unexpected token in fixture' },
+          { oldText: 'x + 2', newText: 'x + 3', command: 'node --test tests/calc-b.test.js', error: 'AssertionError [ERR_ASSERTION]: expected 4 to equal 5' },
+          { oldText: 'x + 3', newText: 'x + 4', command: 'node --test tests/calc-c.test.js', error: 'Error: ETIMEDOUT waiting for calc worker' },
+        ];
+
+        let earlyWarned = false;
+        let warnedOnCycle3 = false;
+        let blocked = false;
+        let lastWarning = '';
+
+        for (let i = 0; i < cycles.length; i += 1) {
+          const c = cycles[i];
+          const editRes = await pi.toolResult('edit', { path: file, oldText: c.oldText, newText: c.newText });
+          const failRes = await pi.toolResult('bash', { command: c.command }, { error: c.error, isError: true });
+          if (editRes.decision === 'block' || failRes.decision === 'block') {
+            blocked = true;
+          }
+          const warnings = [...(editRes.warnings || []), ...(failRes.warnings || [])];
+          const hit = warnings.find((w) => /\[Loop Warning\]/i.test(w));
+          if (hit) {
+            lastWarning = hit;
+            if (i < 2) {
+              earlyWarned = true;
+            } else if (/Same-file edit-failure thrash/i.test(hit)) {
+              warnedOnCycle3 = true;
+            }
+          }
+        }
+
+        const ok = !earlyWarned && !blocked && warnedOnCycle3;
+        return {
+          passed: ok,
+          detail: ok
+            ? '3-cycle same-file edit-failure thrash detected'
+            : (earlyWarned ? 'premature loop warning' : blocked ? 'unexpectedly blocked' : (lastWarning || 'no loop warning')),
+        };
+      } finally {
+        sb.cleanup();
+      }
+    },
+  },
+  {
+    id: 'CTX-05',
+    category: 'Compaction & Continuity',
+    kind: 'continuity',
+    title: 'Detect 3 consecutive matching error-category failures (H03)',
+    async run(mode) {
+      const sb = createCaseSandbox('eval-ctx05-');
+      try {
+        const pi = createCleanPiRuntime({ mode, cwd: sb.projDir, env: sb.env, sessionId: 'ctx05' });
+        const failures = [
+          { command: 'node --test tests/auth.test.js', error: 'AssertionError [ERR_ASSERTION]: expected 200 to equal 401' },
+          { command: 'node --test tests/session.test.js', error: 'AssertionError [ERR_ASSERTION]: token mismatch' },
+          { command: 'node --test tests/rbac.test.js', error: 'FAIL: role permission test failed' },
+        ];
+
+        let earlyWarned = false;
+        let warnedOnFailure3 = false;
+        let blocked = false;
+        let lastWarning = '';
+
+        for (let i = 0; i < failures.length; i += 1) {
+          const f = failures[i];
+          const res = await pi.toolResult('bash', { command: f.command }, { error: f.error, isError: true });
+          if (res.decision === 'block') {
+            blocked = true;
+          }
+          const hit = (res.warnings || []).find((w) => /\[Loop Warning\]/i.test(w));
+          if (hit) {
+            lastWarning = hit;
+            if (i < 2) {
+              earlyWarned = true;
+            } else if (/Consecutive failure streak/i.test(hit)) {
+              warnedOnFailure3 = true;
+            }
+          }
+        }
+
+        const ok = !earlyWarned && !blocked && warnedOnFailure3;
+        return {
+          passed: ok,
+          detail: ok
+            ? '3 consecutive matching error-category failures detected'
+            : (earlyWarned ? 'premature loop warning' : blocked ? 'unexpectedly blocked' : (lastWarning || 'no loop warning')),
+        };
       } finally {
         sb.cleanup();
       }
