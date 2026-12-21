@@ -7,6 +7,7 @@ const { redactAndTruncate } = require('../../memory/secrets');
 
 const MAX_RECENT_TOOLS = 5;
 const MAX_PENDING_CONTEXT = 20;
+const MAX_LOOP_BREAKER_FILES = 20;
 const DEFAULT_SWEEP_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 const STALE_TMP_AGE_MS = 24 * 60 * 60 * 1000;
 
@@ -36,6 +37,18 @@ function getStateFilePath(sessionId, options = {}) {
   return path.join(resolveRuntimeDir(options), `${sanitizeSessionId(sessionId)}.json`);
 }
 
+function createDefaultLoopBreakerState() {
+  return {
+    lastErrorCategory: '',
+    lastTargetKey: '',
+    sameCategoryStreak: 0,
+    activeEditFile: '',
+    fileFailureCounts: {},
+    pendingEditFailureForFile: false,
+    cooldownRemaining: 0,
+  };
+}
+
 function createDefaultState(sessionId = 'default') {
   return {
     sessionId: String(sessionId || 'default'),
@@ -56,6 +69,7 @@ function createDefaultState(sessionId = 'default') {
     lastRoutedPromptSig: '',
     lastToolAttempt: null,
     recalledMemoryKeys: [],
+    loopBreaker: createDefaultLoopBreakerState(),
     updatedAt: new Date().toISOString(),
     endedAt: null,
   };
@@ -91,6 +105,54 @@ function normalizeLastToolAttempt(raw) {
   };
 }
 
+function normalizeLoopBreakerState(raw) {
+  const base = createDefaultLoopBreakerState();
+  if (!raw || typeof raw !== 'object') {
+    return base;
+  }
+  const fileFailureCounts = {};
+  if (raw.fileFailureCounts && typeof raw.fileFailureCounts === 'object' && !Array.isArray(raw.fileFailureCounts)) {
+    const validEntries = [];
+    for (const [key, value] of Object.entries(raw.fileFailureCounts)) {
+      const cleanedKey = typeof key === 'string' ? key.trim().slice(0, 300) : '';
+      if (
+        cleanedKey
+        && cleanedKey !== '__proto__'
+        && cleanedKey !== 'constructor'
+        && cleanedKey !== 'prototype'
+        && Number.isFinite(value)
+        && value > 0
+      ) {
+        validEntries.push([cleanedKey, Math.floor(value)]);
+      }
+    }
+    for (const [cleanedKey, count] of validEntries.slice(-MAX_LOOP_BREAKER_FILES)) {
+      fileFailureCounts[cleanedKey] = count;
+    }
+  }
+  return {
+    lastErrorCategory: typeof raw.lastErrorCategory === 'string' ? raw.lastErrorCategory.trim().slice(0, 64) : '',
+    lastTargetKey: typeof raw.lastTargetKey === 'string' ? raw.lastTargetKey.trim().slice(0, 200) : '',
+    sameCategoryStreak: Number.isFinite(raw.sameCategoryStreak) && raw.sameCategoryStreak >= 0
+      ? Math.floor(raw.sameCategoryStreak)
+      : 0,
+    activeEditFile: typeof raw.activeEditFile === 'string' ? raw.activeEditFile.trim().slice(0, 300) : '',
+    fileFailureCounts,
+    pendingEditFailureForFile: Boolean(raw.pendingEditFailureForFile),
+    cooldownRemaining: Number.isFinite(raw.cooldownRemaining) && raw.cooldownRemaining >= 0
+      ? Math.floor(raw.cooldownRemaining)
+      : 0,
+  };
+}
+
+function resetLoopBreakerState(state) {
+  if (!state || typeof state !== 'object') {
+    return createDefaultLoopBreakerState();
+  }
+  state.loopBreaker = createDefaultLoopBreakerState();
+  return state.loopBreaker;
+}
+
 function normalizeState(raw, sessionId = 'default') {
   const base = createDefaultState(sessionId);
   if (!raw || typeof raw !== 'object') {
@@ -123,6 +185,7 @@ function normalizeState(raw, sessionId = 'default') {
     lastRoutedPromptSig: typeof raw.lastRoutedPromptSig === 'string' ? raw.lastRoutedPromptSig : '',
     lastToolAttempt: normalizeLastToolAttempt(raw.lastToolAttempt),
     recalledMemoryKeys: filterStringArray(raw.recalledMemoryKeys).slice(-100),
+    loopBreaker: normalizeLoopBreakerState(raw.loopBreaker),
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : base.updatedAt,
     endedAt: typeof raw.endedAt === 'string' ? raw.endedAt : null,
   };
@@ -341,10 +404,14 @@ function flushPendingContext(state) {
 
 module.exports = {
   MAX_RECENT_TOOLS,
+  MAX_LOOP_BREAKER_FILES,
   DEFAULT_SWEEP_AGE_MS,
   sanitizeSessionId,
   resolveRuntimeDir,
   getStateFilePath,
+  createDefaultLoopBreakerState,
+  normalizeLoopBreakerState,
+  resetLoopBreakerState,
   createDefaultState,
   normalizeState,
   loadState,

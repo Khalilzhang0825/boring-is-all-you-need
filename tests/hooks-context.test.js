@@ -1883,3 +1883,653 @@ test('Ticket #33: Post-compaction recovery banner appends 1-line Output Contract
   );
   assert.doesNotMatch(promptRes.additionalContext, /Output Contract/);
 });
+
+test('Ticket #38: loopBreaker state defaults, legacy JSON compatibility, sanitization, and <=20 file cap', (t) => {
+  const dataDir = makeTempDir('harness-t38-state-');
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+  const env = baseEnv(dataDir);
+  const resolveDataDir = (e) => e.HARNESS_DATA_DIR;
+
+  // 1. Default state includes bounded loopBreaker shape
+  const defaults = createDefaultState('t38-def');
+  assert.deepEqual(defaults.loopBreaker, {
+    lastErrorCategory: '',
+    lastTargetKey: '',
+    sameCategoryStreak: 0,
+    activeEditFile: '',
+    fileFailureCounts: {},
+    pendingEditFailureForFile: false,
+    cooldownRemaining: 0,
+  });
+
+  // 2. Legacy runtime state JSON missing loopBreaker loads cleanly with defaults
+  const legacyPath = getStateFilePath('t38-legacy', { env, resolveDataDir });
+  fs.mkdirSync(path.dirname(legacyPath), { recursive: true });
+  fs.writeFileSync(
+    legacyPath,
+    JSON.stringify({
+      sessionId: 't38-legacy',
+      toolCallCount: 4,
+      readFiles: ['/tmp/legacy.js'],
+      recentTools: [],
+    }),
+    'utf8'
+  );
+  const loadedLegacy = loadState('t38-legacy', { env, resolveDataDir });
+  assert.equal(loadedLegacy.toolCallCount, 4);
+  assert.deepEqual(loadedLegacy.loopBreaker, defaults.loopBreaker);
+
+  // 3. Corrupt fields sanitize cleanly and fileFailureCounts caps at <= 20 most recent entries
+  const oversizedMap = {};
+  for (let i = 1; i <= 25; i += 1) {
+    oversizedMap[`/tmp/file-${i}.js`] = i;
+  }
+  oversizedMap[''] = 9;
+  oversizedMap['/tmp/bad-zero.js'] = 0;
+  oversizedMap['/tmp/bad-neg.js'] = -3;
+  oversizedMap['/tmp/bad-str.js'] = 'nan';
+
+  const corruptLbPath = getStateFilePath('t38-cap', { env, resolveDataDir });
+  fs.writeFileSync(
+    corruptLbPath,
+    JSON.stringify({
+      sessionId: 't38-cap',
+      loopBreaker: {
+        lastErrorCategory: 123,
+        lastTargetKey: null,
+        sameCategoryStreak: -5,
+        activeEditFile: 99,
+        fileFailureCounts: oversizedMap,
+        pendingEditFailureForFile: 'yes',
+        cooldownRemaining: -2,
+      },
+    }),
+    'utf8'
+  );
+
+  const sanitized = loadState('t38-cap', { env, resolveDataDir });
+  assert.equal(sanitized.loopBreaker.lastErrorCategory, '');
+  assert.equal(sanitized.loopBreaker.lastTargetKey, '');
+  assert.equal(sanitized.loopBreaker.sameCategoryStreak, 0);
+  assert.equal(sanitized.loopBreaker.activeEditFile, '');
+  assert.equal(sanitized.loopBreaker.pendingEditFailureForFile, true);
+  assert.equal(sanitized.loopBreaker.cooldownRemaining, 0);
+  const keys = Object.keys(sanitized.loopBreaker.fileFailureCounts);
+  assert.equal(keys.length, 20, `Expected <= 20 bounded fileFailureCounts entries, got ${keys.length}`);
+  assert.equal(keys[0], '/tmp/file-6.js');
+  assert.equal(keys[19], '/tmp/file-25.js');
+  assert.equal(sanitized.loopBreaker.fileFailureCounts['/tmp/file-25.js'], 25);
+});
+
+test('Ticket #38: H03 Stuck-Circuit Breaker detects all 3 triggers, deduplicates co-occurrence, and excludes PreToolUse blocks', (t) => {
+  const dataDir = makeTempDir('harness-t38-triggers-');
+  const projectDir = makeTempDir('harness-t38-trig-proj-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
+  const memory = createStubMemory({ dataDir });
+  const guards = createNoopGuards();
+  const opts = { env, memory, guards, resolveDataDir: memory.resolveDataDir };
+
+  function assertUnifiedLoopWarning(warnings, reasonRe) {
+    const loopWarnings = warnings.filter((w) => w.startsWith('[Loop Warning]'));
+    assert.equal(loopWarnings.length, 1, `Expected exactly 1 [Loop Warning], got ${loopWarnings.length}: ${JSON.stringify(warnings)}`);
+    const lines = loopWarnings[0].split('\n');
+    assert.equal(lines.length, 3, `Expected 3-line [Loop Warning], got ${lines.length} lines:\n${loopWarnings[0]}`);
+    assert.match(lines[0], reasonRe);
+    assert.match(loopWarnings[0], /verified facts/i);
+    assert.match(loopWarnings[0], /root cause/i);
+    assert.match(loopWarnings[0], /diagnostic check/i);
+  }
+
+  // Trigger 1: 5/5 identical repeat upgraded to unified 3-line [Loop Warning] with decision: 'allow'
+  for (let i = 0; i < 4; i += 1) {
+    const r = dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId: 't38-exact', cwd: projectDir, toolName: 'Read', toolInput: { filePath: 'src/app.js' } },
+      opts
+    );
+    assert.equal(r.decision, 'allow');
+    assert.equal(r.warnings.length, 0);
+  }
+  const exact5 = dispatchEvent(
+    { host: 'claude', eventName: 'PostToolUse', sessionId: 't38-exact', cwd: projectDir, toolName: 'Read', toolInput: { filePath: 'src/app.js' } },
+    opts
+  );
+  assert.equal(exact5.decision, 'allow');
+  assertUnifiedLoopWarning(exact5.warnings, /exact repeat/i);
+
+  // Trigger 2a: 3 consecutive failures matching same errorCategory across different commands
+  const catCmds = [
+    { command: 'npm test', toolError: 'AssertionError: expected 1 to equal 2' },
+    { command: 'node --test tests/a.test.js', toolError: 'ERR_ASSERTION: mismatch' },
+    { command: 'npx vitest run', toolError: 'FAIL tests/b.test.js' },
+  ];
+  catCmds.forEach((item, idx) => {
+    const r = dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId: 't38-cat', cwd: projectDir, toolName: 'Bash', toolInput: { command: item.command }, toolError: item.toolError },
+      opts
+    );
+    assert.equal(r.decision, 'allow');
+    if (idx < 2) {
+      assert.equal(r.warnings.length, 0);
+    } else {
+      assertUnifiedLoopWarning(r.warnings, /failure streak/i);
+    }
+  });
+
+  // Trigger 2b: 3 consecutive failures on same command with CHANGING error categories (and finite non-zero exitCode)
+  const sameCmdChangingErrors = [
+    { toolError: 'SyntaxError: unexpected token' },
+    { toolError: 'ReferenceError: foo is not defined' },
+    { exitCode: 2 },
+  ];
+  sameCmdChangingErrors.forEach((item, idx) => {
+    const r = dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId: 't38-cmd', cwd: projectDir, toolName: 'Bash', toolInput: { command: 'node scripts/check.js' }, ...item },
+      opts
+    );
+    assert.equal(r.decision, 'allow');
+    if (idx < 2) {
+      assert.equal(r.warnings.length, 0);
+    } else {
+      assertUnifiedLoopWarning(r.warnings, /failure streak/i);
+    }
+  });
+
+  // Trigger 3a: 3 same-file edit-failure cycles with varying diffs AND varying failing commands/errors
+  const targetFile = path.join(projectDir, 'src', 'calc.js');
+  const cycleCommands = [
+    { command: 'node run-a.js', toolError: 'ENOENT: missing fixture' },
+    { command: 'node run-b.js', toolError: 'ETIMEDOUT: timed out' },
+    { command: 'node run-c.js', toolError: 'AssertionError: wrong sum' },
+  ];
+  for (let i = 0; i < 3; i += 1) {
+    const editRes = dispatchEvent(
+      {
+        host: 'claude',
+        eventName: 'PostToolUse',
+        sessionId: 't38-file',
+        cwd: projectDir,
+        toolName: 'Edit',
+        toolInput: { filePath: targetFile, oldString: `v${i}`, newString: `v${i + 1}` },
+      },
+      opts
+    );
+    assert.equal(editRes.decision, 'allow');
+    assert.equal(editRes.warnings.length, 0);
+
+    const failRes = dispatchEvent(
+      {
+        host: 'claude',
+        eventName: 'PostToolUse',
+        sessionId: 't38-file',
+        cwd: projectDir,
+        toolName: 'Bash',
+        toolInput: { command: cycleCommands[i].command },
+        toolError: cycleCommands[i].toolError,
+      },
+      opts
+    );
+    assert.equal(failRes.decision, 'allow');
+    if (i < 2) {
+      assert.equal(failRes.warnings.length, 0);
+    } else {
+      assertUnifiedLoopWarning(failRes.warnings, /same-file edit-failure thrash/i);
+      assert.match(failRes.warnings[0], /calc\.js/);
+    }
+  }
+
+  // Trigger 3b: H14 post-tool syntax-check warnings count as qualifying direct edit failures
+  const h14Guards = createNoopGuards({
+    runPostToolGuards: () => ({
+      decision: 'allow',
+      reason: '',
+      additionalContext: '',
+      warnings: ['[H14] JS syntax error in src/broken.js: Unexpected token'],
+    }),
+  });
+  for (let i = 0; i < 3; i += 1) {
+    const r = dispatchEvent(
+      {
+        host: 'claude',
+        eventName: 'PostToolUse',
+        sessionId: 't38-h14',
+        cwd: projectDir,
+        toolName: 'Edit',
+        toolInput: { filePath: path.join(projectDir, 'src', 'broken.js'), oldString: `a${i}`, newString: `b${i}` },
+      },
+      { env, memory, guards: h14Guards, resolveDataDir: memory.resolveDataDir }
+    );
+    assert.equal(r.decision, 'allow');
+    if (i < 2) {
+      assert.equal(r.warnings.some((w) => w.startsWith('[Loop Warning]')), false);
+    } else {
+      assertUnifiedLoopWarning(r.warnings, /same-file edit-failure thrash/i);
+    }
+  }
+
+  // Co-occurrence deduplication: 5 identical failing calls -> #3 fires, #4 suppressed, #5 matches BOTH exact-repeat & streak -> emits at most ONE [Loop Warning] preferring failure reason + failure cooldown
+  for (let i = 1; i <= 5; i += 1) {
+    const r = dispatchEvent(
+      {
+        host: 'claude',
+        eventName: 'PostToolUse',
+        sessionId: 't38-cooccur',
+        cwd: projectDir,
+        toolName: 'Bash',
+        toolInput: { command: 'npm test' },
+        toolError: 'AssertionError: still failing',
+      },
+      opts
+    );
+    assert.equal(r.decision, 'allow');
+    if (i === 3 || i === 5) {
+      assertUnifiedLoopWarning(r.warnings, /failure streak/i);
+    } else {
+      assert.equal(r.warnings.filter((w) => w.startsWith('[Loop Warning]')).length, 0);
+    }
+  }
+  const cooccurState = loadState('t38-cooccur', { env, resolveDataDir: memory.resolveDataDir });
+  assert.equal(cooccurState.loopBreaker.cooldownRemaining, 1);
+
+  // PreToolUse guard blocks MUST NOT count toward semantic thrash
+  const blockingGuards = createNoopGuards({
+    runPreToolGuards: () => ({
+      decision: 'block',
+      reason: '[H08] GateGuard: Read existing file before editing',
+      additionalContext: '',
+      warnings: [],
+    }),
+  });
+  for (let i = 0; i < 4; i += 1) {
+    const blocked = dispatchEvent(
+      { host: 'claude', eventName: 'PreToolUse', sessionId: 't38-preblock', cwd: projectDir, toolName: 'Edit', toolInput: { filePath: targetFile } },
+      { env, memory, guards: blockingGuards, resolveDataDir: memory.resolveDataDir }
+    );
+    assert.equal(blocked.decision, 'block');
+    assert.equal(blocked.warnings.some((w) => w.startsWith('[Loop Warning]')), false);
+  }
+  const preBlockState = loadState('t38-preblock', { env, resolveDataDir: memory.resolveDataDir });
+  assert.equal(preBlockState.loopBreaker.sameCategoryStreak, 0);
+  assert.deepEqual(preBlockState.loopBreaker.fileFailureCounts, {});
+});
+
+test('Ticket #38: TDD zero-FP, passing verification reset, cooldown #3/#5/#7 cadence, and context-watermark isolation', (t) => {
+  const dataDir = makeTempDir('harness-t38-tdd-');
+  const projectDir = makeTempDir('harness-t38-tdd-proj-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  let mockUsage = null;
+  const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
+  const memory = createStubMemory({ dataDir, readTranscriptUsage: () => mockUsage });
+  const guards = createNoopGuards();
+  const opts = { env, memory, guards, resolveDataDir: memory.resolveDataDir };
+
+  // 1. Normal red-red-green TDD: Edit test -> fail #1 -> Edit impl -> fail #2 -> Edit impl -> passing verification
+  const testFile = path.join(projectDir, 'tests', 'math.test.js');
+  const implFile = path.join(projectDir, 'src', 'math.js');
+  const tddSteps = [
+    { toolName: 'Edit', toolInput: { filePath: testFile, oldString: 'a', newString: 'b' } },
+    { toolName: 'Bash', toolInput: { command: 'node --test tests/math.test.js' }, toolError: 'AssertionError: expected 4' },
+    { toolName: 'Edit', toolInput: { filePath: implFile, oldString: '0', newString: '1' } },
+    { toolName: 'Bash', toolInput: { command: 'node --test tests/math.test.js' }, toolError: 'AssertionError: expected 4' },
+    { toolName: 'Edit', toolInput: { filePath: implFile, oldString: '1', newString: '4' } },
+    { toolName: 'Bash', toolInput: { command: 'node --test tests/math.test.js' }, exitCode: 0 },
+  ];
+  for (const step of tddSteps) {
+    const r = dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId: 't38-tdd', cwd: projectDir, ...step },
+      opts
+    );
+    assert.equal(r.decision, 'allow');
+    assert.equal(r.warnings.filter((w) => w.startsWith('[Loop Warning]')).length, 0);
+  }
+
+  // Counters MUST be completely reset immediately after passing verification
+  const afterPass = loadState('t38-tdd', { env, resolveDataDir: memory.resolveDataDir });
+  assert.equal(afterPass.loopBreaker.sameCategoryStreak, 0);
+  assert.equal(afterPass.loopBreaker.lastErrorCategory, '');
+  assert.equal(afterPass.loopBreaker.lastTargetKey, '');
+  assert.equal(afterPass.loopBreaker.activeEditFile, '');
+  assert.deepEqual(afterPass.loopBreaker.fileFailureCounts, {});
+  assert.equal(afterPass.loopBreaker.pendingEditFailureForFile, false);
+  assert.equal(afterPass.loopBreaker.cooldownRemaining, 0);
+
+  // Subsequent single failure starts fresh at streak = 1 (zero warning)
+  const postPassFail = dispatchEvent(
+    {
+      host: 'claude',
+      eventName: 'PostToolUse',
+      sessionId: 't38-tdd',
+      cwd: projectDir,
+      toolName: 'Bash',
+      toolInput: { command: 'node --test tests/math.test.js' },
+      toolError: 'AssertionError: new test',
+    },
+    opts
+  );
+  assert.equal(postPassFail.warnings.length, 0);
+  assert.equal(loadState('t38-tdd', { env, resolveDataDir: memory.resolveDataDir }).loopBreaker.sameCategoryStreak, 1);
+
+  // 2. 1 edit followed by 3 non-failing read/info commands emits zero warnings
+  const readInfoSteps = [
+    { toolName: 'Edit', toolInput: { filePath: implFile, oldString: '4', newString: '5' } },
+    { toolName: 'Read', toolInput: { filePath: testFile } },
+    { toolName: 'Bash', toolInput: { command: 'git status' }, exitCode: 0 },
+    { toolName: 'Bash', toolInput: { command: 'ls -la' }, exitCode: 0 },
+  ];
+  for (const step of readInfoSteps) {
+    const r = dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId: 't38-readinfo', cwd: projectDir, ...step },
+      opts
+    );
+    assert.equal(r.warnings.length, 0);
+  }
+  assert.deepEqual(loadState('t38-readinfo', { env, resolveDataDir: memory.resolveDataDir }).loopBreaker.fileFailureCounts, {});
+
+  // 3. Failure cooldown cadence: fires on #3, suppresses #4 (cooldownRemaining 1 -> 0), re-triggers on #5 and #7
+  const firedAt = [];
+  for (let i = 1; i <= 7; i += 1) {
+    const r = dispatchEvent(
+      {
+        host: 'claude',
+        eventName: 'PostToolUse',
+        sessionId: 't38-cool',
+        cwd: projectDir,
+        toolName: 'Bash',
+        toolInput: { command: `node check-${i}.js` },
+        toolError: `AssertionError: failure ${i}`,
+      },
+      opts
+    );
+    if (r.warnings.some((w) => w.startsWith('[Loop Warning]'))) {
+      firedAt.push(i);
+    }
+    const lb = loadState('t38-cool', { env, resolveDataDir: memory.resolveDataDir }).loopBreaker;
+    if (i === 3 || i === 5 || i === 7) {
+      assert.equal(lb.cooldownRemaining, 1, `Expected cooldownRemaining=1 right after firing at #${i}`);
+    } else if (i === 4 || i === 6) {
+      assert.equal(lb.cooldownRemaining, 0, `Expected cooldownRemaining=0 after suppressing #${i}`);
+    }
+  }
+  assert.deepEqual(firedAt, [3, 5, 7]);
+
+  // Non-failing 5-repeat is unaffected even when cooldownRemaining === 1 from an earlier failure trigger
+  for (let i = 1; i <= 5; i += 1) {
+    const r = dispatchEvent(
+      {
+        host: 'claude',
+        eventName: 'PostToolUse',
+        sessionId: 't38-cool',
+        cwd: projectDir,
+        toolName: 'Read',
+        toolInput: { filePath: implFile },
+      },
+      opts
+    );
+    const hasLoop = r.warnings.some((w) => w.startsWith('[Loop Warning]'));
+    assert.equal(hasLoop, i === 5, `Expected non-failing 5-repeat to fire at call #5 despite cooldownRemaining=1`);
+  }
+
+  // 4. Context-watermark (<= 35% / <= 25%) throttling remains unaffected when Stuck-Circuit Breaker triggers
+  mockUsage = { contextTokens: 136000, windowTokens: 200000 }; // 32% remaining -> Context WARNING
+  const wm1 = dispatchEvent(
+    {
+      host: 'claude',
+      eventName: 'PostToolUse',
+      sessionId: 't38-wm',
+      cwd: projectDir,
+      transcriptPath: '/tmp/wm.jsonl',
+      toolName: 'Read',
+      toolInput: { filePath: 'a.js' },
+    },
+    opts
+  );
+  assert.ok(wm1.warnings.some((w) => w.includes('[Context WARNING]')));
+
+  // Next 3 calls are failing Bash commands -> call #4 triggers [Loop Warning], MUST NOT emit [Context WARNING] or reset lastWarnKey/callsSinceWarn
+  for (let i = 1; i <= 3; i += 1) {
+    const r = dispatchEvent(
+      {
+        host: 'claude',
+        eventName: 'PostToolUse',
+        sessionId: 't38-wm',
+        cwd: projectDir,
+        transcriptPath: '/tmp/wm.jsonl',
+        toolName: 'Bash',
+        toolInput: { command: `node fail-${i}.js` },
+        toolError: `AssertionError: err ${i}`,
+      },
+      opts
+    );
+    assert.equal(r.warnings.some((w) => w.includes('[Context WARNING]')), false, `Context WARNING must stay throttled on call +${i}`);
+    assert.equal(r.warnings.some((w) => w.startsWith('[Loop Warning]')), i === 3);
+  }
+  const wmAfterBreaker = loadState('t38-wm', { env, resolveDataDir: memory.resolveDataDir });
+  assert.equal(wmAfterBreaker.lastWarnKey, 'context:warning');
+  assert.equal(wmAfterBreaker.callsSinceWarn, 3);
+
+  // Call +4 still throttled, call +5 re-emits [Context WARNING] on exact 5-call cadence
+  const wm4 = dispatchEvent(
+    { host: 'claude', eventName: 'PostToolUse', sessionId: 't38-wm', cwd: projectDir, transcriptPath: '/tmp/wm.jsonl', toolName: 'Read', toolInput: { filePath: 'b.js' } },
+    opts
+  );
+  assert.equal(wm4.warnings.some((w) => w.includes('[Context WARNING]')), false);
+
+  const wm5 = dispatchEvent(
+    { host: 'claude', eventName: 'PostToolUse', sessionId: 't38-wm', cwd: projectDir, transcriptPath: '/tmp/wm.jsonl', toolName: 'Read', toolInput: { filePath: 'c.js' } },
+    opts
+  );
+  assert.ok(wm5.warnings.some((w) => w.includes('[Context WARNING]')));
+});
+
+test('Ticket #38: PostCompact, SessionStart(compact), and SessionEnd (H06) clear loopBreaker completely', (t) => {
+  const dataDir = makeTempDir('harness-t38-reset-');
+  const projectDir = makeTempDir('harness-t38-reset-proj-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  const env = baseEnv(dataDir, { HARNESS_GLOBAL_SKILLS_DIR: 'off', HARNESS_SKILL_VAULT_INDEX: 'off' });
+  const memory = createStubMemory({ dataDir });
+  const guards = createNoopGuards();
+  const opts = { env, memory, guards, resolveDataDir: memory.resolveDataDir };
+
+  function seedFailures(sessionId) {
+    const filePath = path.join(projectDir, 'src', 'mod.js');
+    for (let i = 0; i < 2; i += 1) {
+      dispatchEvent(
+        { host: 'claude', eventName: 'PostToolUse', sessionId, cwd: projectDir, toolName: 'Edit', toolInput: { filePath, oldString: `a${i}`, newString: `b${i}` } },
+        opts
+      );
+      dispatchEvent(
+        { host: 'claude', eventName: 'PostToolUse', sessionId, cwd: projectDir, toolName: 'Bash', toolInput: { command: 'npm test' }, toolError: 'AssertionError: fail' },
+        opts
+      );
+    }
+    const st = loadState(sessionId, { env, resolveDataDir: memory.resolveDataDir });
+    assert.equal(st.loopBreaker.sameCategoryStreak, 2);
+    assert.equal(st.loopBreaker.fileFailureCounts[filePath], 2);
+  }
+
+  function assertCleared(sessionId) {
+    const st = loadState(sessionId, { env, resolveDataDir: memory.resolveDataDir });
+    assert.deepEqual(st.loopBreaker, {
+      lastErrorCategory: '',
+      lastTargetKey: '',
+      sameCategoryStreak: 0,
+      activeEditFile: '',
+      fileFailureCounts: {},
+      pendingEditFailureForFile: false,
+      cooldownRemaining: 0,
+    });
+    assert.deepEqual(st.recentTools, []);
+    // A single subsequent failure must NOT trip the breaker
+    const nextFail = dispatchEvent(
+      { host: 'claude', eventName: 'PostToolUse', sessionId, cwd: projectDir, toolName: 'Bash', toolInput: { command: 'npm test' }, toolError: 'AssertionError: fail' },
+      opts
+    );
+    assert.equal(nextFail.warnings.filter((w) => w.startsWith('[Loop Warning]')).length, 0);
+  }
+
+  // (a) PostCompact
+  seedFailures('t38-post-compact');
+  const pcRes = dispatchEvent(
+    { host: 'codex', eventName: 'PostCompact', sessionId: 't38-post-compact', cwd: projectDir },
+    opts
+  );
+  assert.match(pcRes.additionalContext, /\[Harness Post-Compaction Recovery\]/);
+  assertCleared('t38-post-compact');
+
+  // (b) SessionStart with source === 'compact'
+  seedFailures('t38-start-compact');
+  const scRes = dispatchEvent(
+    { host: 'claude', eventName: 'SessionStart', source: 'compact', sessionId: 't38-start-compact', cwd: projectDir },
+    opts
+  );
+  assert.match(scRes.additionalContext, /\[Harness Post-Compaction Recovery\]/);
+  assertCleared('t38-start-compact');
+
+  // (c) SessionEnd (H06)
+  seedFailures('t38-session-end');
+  dispatchEvent(
+    { host: 'claude', eventName: 'SessionEnd', sessionId: 't38-session-end', cwd: projectDir },
+    opts
+  );
+  assertCleared('t38-session-end');
+});
+
+test('Ticket #38: Cross-host Stuck-Circuit Breaker verification across Claude, Antigravity, Codex, and Pi clean-room', async (t) => {
+  const dataDir = makeTempDir('harness-t38-hosts-');
+  const projectDir = makeTempDir('harness-t38-hosts-proj-');
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  });
+
+  const { handleClaudePayload } = require('../adapters/claude/hook-entry');
+  const { handleAntigravityPayload } = require('../adapters/antigravity/hook-entry');
+  const { handleCodexPayload } = require('../adapters/codex/hook-entry');
+  const { handlePiPayload } = require('../adapters/pi/hook-entry');
+  const { createCleanPiRuntime } = require('../evals/pi-cleanroom');
+
+  const env = baseEnv(dataDir, {
+    HARNESS_GLOBAL_SKILLS_DIR: 'off',
+    HARNESS_SKILL_VAULT_INDEX: 'off',
+    HARNESS_CLAUDE_SKILLS_DIR: 'off',
+  });
+
+  // 1. Claude Code: 3 consecutive failing Bash PostToolUse calls emit 3-line [Loop Warning] in hookSpecificOutput.additionalContext
+  let claudeOut = null;
+  for (let i = 1; i <= 3; i += 1) {
+    claudeOut = await handleClaudePayload(
+      'PostToolUse',
+      {
+        session_id: 'host-claude',
+        cwd: projectDir,
+        tool_name: 'Bash',
+        tool_input: { command: 'npm test' },
+        tool_response: { is_error: true, stderr: `AssertionError: case ${i}` },
+      },
+      { env }
+    );
+    assert.equal(claudeOut.exitCode, 0);
+  }
+  const claudeJson = JSON.parse(claudeOut.stdout);
+  assert.equal(claudeJson.hookSpecificOutput.hookEventName, 'PostToolUse');
+  assert.match(claudeJson.hookSpecificOutput.additionalContext, /^\[Loop Warning\]/);
+  assert.equal(claudeJson.hookSpecificOutput.additionalContext.split('\n').length, 3);
+
+  // 2. Antigravity: PostToolUse buffers warning (returns '{}'), then PreInvocation flushes into injectSteps
+  for (let i = 1; i <= 3; i += 1) {
+    const agPost = await handleAntigravityPayload(
+      'PostToolUse',
+      {
+        conversationId: 'host-agy',
+        workspacePaths: [projectDir],
+        toolCall: { name: 'run_command', args: { CommandLine: 'npm test' } },
+        error: `AssertionError: agy fail ${i}`,
+      },
+      { env }
+    );
+    assert.equal(agPost.exitCode, 0);
+    assert.equal(agPost.stdout, '{}');
+  }
+  const agPre = await handleAntigravityPayload(
+    'PreInvocation',
+    {
+      conversationId: 'host-agy',
+      workspacePaths: [projectDir],
+      lastUserInput: 'fix the failing test',
+    },
+    { env }
+  );
+  assert.equal(agPre.exitCode, 0);
+  const agPreJson = JSON.parse(agPre.stdout);
+  const agInjected = agPreJson.injectSteps && agPreJson.injectSteps[0]?.systemMessage?.systemMessage;
+  assert.ok(agInjected, 'Expected Antigravity PreInvocation to flush buffered [Loop Warning]');
+  assert.match(agInjected, /\[Loop Warning\]/);
+  assert.match(agInjected, /verified facts/i);
+
+  // 3. Codex: PostToolUse with non-zero tool_response.exit_code surfaces [Loop Warning] cleanly
+  let codexOut = null;
+  for (let i = 1; i <= 3; i += 1) {
+    codexOut = await handleCodexPayload(
+      'PostToolUse',
+      {
+        session_id: 'host-codex',
+        cwd: projectDir,
+        tool_name: 'exec_command',
+        tool_input: { cmd: 'npm test' },
+        tool_response: { exit_code: 1, stderr: `FAIL suite ${i}` },
+      },
+      { env }
+    );
+    assert.equal(codexOut.exitCode, 0);
+  }
+  const codexJson = JSON.parse(codexOut.stdout);
+  assert.equal(codexJson.hookSpecificOutput.hookEventName, 'PostToolUse');
+  assert.match(codexJson.hookSpecificOutput.additionalContext, /^\[Loop Warning\]/);
+  assert.equal(codexJson.hookSpecificOutput.additionalContext.split('\n').length, 3);
+
+  // 4. Pi Agent clean-room & adapter: tool_result with isError and error forwards to H03 and emits [Loop Warning]
+  const pi = createCleanPiRuntime({ mode: 'static', cwd: projectDir, env, sessionId: 'host-pi-clean' });
+  const piFile = path.join(projectDir, 'index.js');
+  let piFinal = null;
+  for (let i = 1; i <= 3; i += 1) {
+    await pi.toolResult('edit', { path: piFile, oldText: `v${i - 1}`, newText: `v${i}` });
+    piFinal = await pi.toolResult(
+      'bash',
+      { command: 'node --test' },
+      i === 1
+        ? { error: 'AssertionError: mismatch 1' }
+        : { isError: true, result: `AssertionError: mismatch ${i}` }
+    );
+    if (i < 3) {
+      assert.equal((piFinal.warnings || []).some((w) => w.startsWith('[Loop Warning]')), false);
+    }
+  }
+  assert.ok(Array.isArray(piFinal.warnings));
+  assert.equal(piFinal.warnings.filter((w) => w.startsWith('[Loop Warning]')).length, 1);
+  assert.equal(piFinal.warnings[0].split('\n').length, 3);
+  assert.match(piFinal.additionalContext, /^\[Loop Warning\]/);
+
+  // Passing verification on Pi resets cleanly
+  const piPass = await pi.toolResult('bash', { command: 'node --test' });
+  assert.equal((piPass.warnings || []).some((w) => w.startsWith('[Loop Warning]')), false);
+  const piAfterResetFail = await handlePiPayload(
+    'tool_result',
+    { sessionId: 'host-pi-clean', cwd: projectDir, toolName: 'bash', input: { command: 'node --test' }, isError: true, result: 'AssertionError: fresh' },
+    { env }
+  );
+  assert.equal(piAfterResetFail.normalizedResult.decision, 'allow');
+  assert.equal(piAfterResetFail.normalizedResult.warnings.filter((w) => w.startsWith('[Loop Warning]')).length, 0);
+});
