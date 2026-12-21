@@ -308,7 +308,7 @@ function tryRealpath(targetPath) {
  * Normalize a resolved path for duplicate/read comparison (case-insensitive on win32).
  */
 function normalizePathKey(filePath, platform = process.platform) {
-  const pathImpl = platform === 'win32' ? path.win32 : path;
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix;
   const normalized = pathImpl.resolve(String(filePath || ''));
   return platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
@@ -319,7 +319,7 @@ function normalizePathKey(filePath, platform = process.platform) {
  */
 function isPathInList(list, targetPath, platform = process.platform) {
   if (!Array.isArray(list) || !targetPath) return false;
-  const pathImpl = platform === 'win32' ? path.win32 : path;
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix;
   const resolved = normalizePathKey(targetPath, platform);
   const rawReal = platform === process.platform ? tryRealpath(pathImpl.resolve(String(targetPath))) : resolved;
   const real = normalizePathKey(rawReal, platform);

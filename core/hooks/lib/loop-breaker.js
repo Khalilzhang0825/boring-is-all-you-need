@@ -22,7 +22,7 @@ function isVerificationCommand(command) {
 }
 
 function getPathImpl(platform = process.platform) {
-  return platform === 'win32' ? path.win32 : path;
+  return platform === 'win32' ? path.win32 : path.posix;
 }
 
 function extractEventFilePath(event, platform = process.platform) {
@@ -33,7 +33,7 @@ function extractEventFilePath(event, platform = process.platform) {
   }
   const pathImpl = getPathImpl(platform);
   const resolved = pathImpl.resolve((event && event.cwd) || process.cwd(), raw.trim());
-  return normalizePathKey(resolved, platform);
+  return platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 function extractEventCommand(event) {

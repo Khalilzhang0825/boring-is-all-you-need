@@ -2547,6 +2547,8 @@ test('loop-breaker: win32 case-insensitive path matching preserves POSIX sensiti
   const posixOpts = { platform: 'linux' };
 
   // 1. win32 path normalization collapses case and slash variants into one canonical key
+  assert.equal(normalizePathKey('C:\\Repo\\src\\Calc.js', 'win32'), 'c:\\repo\\src\\calc.js');
+  assert.equal(normalizePathKey('C:/REPO/src/CALC.js', 'win32'), 'c:\\repo\\src\\calc.js');
   const winA = extractEventFilePath({ cwd: 'C:\\Repo', toolInput: { filePath: 'src\\Calc.js' } }, 'win32');
   const winB = extractEventFilePath({ cwd: 'C:\\Repo', toolInput: { filePath: 'C:\\REPO\\SRC\\calc.js' } }, 'win32');
   const winC = extractEventFilePath({ cwd: 'c:\\repo', toolInput: { filePath: 'src/CALC.js' } }, 'win32');
@@ -2607,6 +2609,8 @@ test('loop-breaker: win32 case-insensitive path matching preserves POSIX sensiti
   assert.match(streakWarning, /\[Loop Warning\]/);
 
   // 4. POSIX path matching remains strictly case-sensitive
+  assert.equal(normalizePathKey('/repo/src/Calc.js', 'linux'), '/repo/src/Calc.js');
+  assert.equal(normalizePathKey('/repo/src/calc.js', 'linux'), '/repo/src/calc.js');
   const posixUpper = extractEventFilePath({ cwd: '/repo', toolInput: { filePath: 'src/Calc.js' } }, 'linux');
   const posixLower = extractEventFilePath({ cwd: '/repo', toolInput: { filePath: 'src/calc.js' } }, 'linux');
   assert.equal(posixUpper, '/repo/src/Calc.js');
