@@ -95,12 +95,12 @@ function startLoopbackServer(handler) {
   });
 }
 
-test('#36 version identifiers are dynamically aligned to package.json (v5.1.0) across constants, CLI, templates, READMEs, and eval artifacts', () => {
+test('#41 version identifiers are dynamically aligned to package.json (v5.2.0) across constants, CLI, templates, READMEs, and eval artifacts', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   const expectedVersion = pkg.version;
   const expectedTag = `v${expectedVersion}`;
 
-  assert.equal(expectedVersion, '5.1.0', 'current release package.json version must be 5.1.0');
+  assert.equal(expectedVersion, '5.2.0', 'current release package.json version must be 5.2.0');
   assert.equal(VERSION, expectedVersion, `core/constants.js VERSION must match package.json (${expectedVersion})`);
 
   const helpRes = runCli(['--help'], { cwd: REPO_ROOT, env: process.env });
@@ -139,7 +139,34 @@ test('#36 version identifiers are dynamically aligned to package.json (v5.1.0) a
   assert.equal(latestEvalJson.outputContract.total, 24, 'latest.json outputContract must cover 24 fixtures');
   assert.equal(latestEvalJson.outputContract.accurate, 24, 'latest.json outputContract must score 24/24');
   assert.equal(latestEvalJson.outputContract.accuracyPct, 100, 'latest.json outputContract accuracy must be 100%');
-  assert.equal(latestEvalJson.modes.static.metrics.alwaysOnRulesLines, 42, 'latest.json must reflect 42L global rules');
+
+  const activeRulesRaw = fs.readFileSync(path.join(REPO_ROOT, 'core', 'rules', 'global.core.md'), 'utf8').replace(/\r\n/g, '\n');
+  const activeRulesLines = activeRulesRaw
+    ? (activeRulesRaw.endsWith('\n') ? activeRulesRaw.split('\n').length - 1 : activeRulesRaw.split('\n').length)
+    : 0;
+  assert.ok(
+    activeRulesLines > 0 && activeRulesLines <= 50,
+    `core/rules/global.core.md must be within 1..50 lines, got ${activeRulesLines}`
+  );
+  assert.equal(
+    latestEvalJson.modes.static.metrics.alwaysOnRulesLines,
+    activeRulesLines,
+    `latest.json static alwaysOnRulesLines must match core/rules/global.core.md (${activeRulesLines}L)`
+  );
+  assert.equal(
+    latestEvalJson.modes.rsi.metrics.alwaysOnRulesLines,
+    activeRulesLines,
+    `latest.json rsi alwaysOnRulesLines must match core/rules/global.core.md (${activeRulesLines}L)`
+  );
+  assert.ok(
+    latestEvalJson.modes.static.metrics.continuityTotal >= 5,
+    `latest.json static continuityTotal must be >= 5, got ${latestEvalJson.modes.static.metrics.continuityTotal}`
+  );
+  assert.ok(
+    latestEvalJson.modes.static.metrics.benignTotal >= 7,
+    `latest.json static benignTotal must be >= 7, got ${latestEvalJson.modes.static.metrics.benignTotal}`
+  );
+
   assert.ok(
     latestEvalMd.includes('Part C · Output Contract Deterministic Fixture Benchmark'),
     'evals/results/latest.md must include Output Contract benchmark section'

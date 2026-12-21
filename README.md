@@ -7,7 +7,7 @@ One compact core for **Claude Code**, **Codex**, **Antigravity**, and **Pi Agent
 
 **English** | [简体中文](./README.zh-CN.md)
 
-![Version: v5.1.0](https://img.shields.io/badge/Version-v5.1.0-0969da.svg)
+![Version: v5.2.0](https://img.shields.io/badge/Version-v5.2.0-0969da.svg)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Node.js: >=20 (Zero Dependencies)](https://img.shields.io/badge/Node.js-%3E%3D20%20(zero%20deps)-339933.svg)
 ![Hosts](https://img.shields.io/badge/Hosts-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity%20%7C%20Pi-6f42c1.svg)
@@ -21,20 +21,21 @@ One compact core for **Claude Code**, **Codex**, **Antigravity**, and **Pi Agent
 
 Modern AI coding agents fail in predictable, boring ways — not because the frontier model is weak, but because the **runtime environment around it** lacks deterministic guardrails and memory continuity:
 
-| Failure Mode | Typical Ad-Hoc Setup | Boring Harness (`v5.1.0`) |
+| Failure Mode | Typical Ad-Hoc Setup | Boring Harness (`v5.2.0`) |
 | --- | --- | --- |
-| **Verbose Replies & Buried Decisions** | Agents narrate every file read and routine edit, burying conclusions and blocking questions in multi-screen fluff. | **6-Clause Output Contract (`42L` EN/zh-CN rules) + Zero-Tax `PostCompact` Re-Anchor** (ADR-0005): Decision Budget scaling, dual-track status anchors, blocking questions last, load-bearing floor, and Escape Hatch — with zero per-turn token tax. |
+| **Generic "Average" Designs & Semantic Retry Loops** | Agents copy generic patterns without questioning legacy constraints, or alternate edits and failing tests in symptom-patching loops that bypass exact-repeat checks. | **First-Principles Gate (`§2`, `45L` rules) + `H03` Stuck-Circuit Breaker** (ADR-0006): keeps routine work on fast `Search-First` reuse; triggers goal-first / Minimum Baseline reasoning only when stuck or making high-stakes choices, and catches `>= 3` failure streaks or same-file edit-failure thrash with `0%` TDD false positives. |
+| **Verbose Replies & Buried Decisions** | Agents narrate every file read and routine edit, burying conclusions and blocking questions in multi-screen fluff. | **6-Clause Output Contract (`45L` EN/zh-CN rules) + Zero-Tax `PostCompact` Re-Anchor** (ADR-0005): Decision Budget scaling, dual-track status anchors, blocking questions last, load-bearing floor, and Escape Hatch — with zero per-turn token tax. |
 | **Unread Blind Edits & Destructive Commands** | Prompts politely ask the model to read first and avoid `rm -rf` or `--no-verify` — ignored under long context. | **Deterministic `PreToolUse` Gates (`H08`–`H11`)** physically block unread edits, sensitive-file blind edits, `rm -rf .git`, `git reset --hard`, PowerShell `Remove-Item -Recurse -Force`, config tampering, and `--no-verify`. |
 | **Silent Error Swallowing** | Agents "fix" broken tests by writing empty `catch {}`, `except: pass`, or `.catch(() => [])`. | **Zero-LLM Silent Failure Hunter (`H15` / `SF01`–`SF04`)** inspects JS/TS, Python, and Go edits deterministically on `PostToolUse` & `Stop`. |
 | **Post-Compaction Amnesia** | After context compaction, agents hallucinate file contents or re-run stale instructions from old summaries. | **Compaction Recovery (`H04`) + Stale-Replay Guard (`H01`)** resets GateGuard read caches, injects recovery steps + 1-line Output Contract re-anchor, and wraps prior snapshots as historical reference only. |
-| **Cross-Host Drift & Skill Duplication** | Copy-pasting giant `CLAUDE.md` / `AGENTS.md` files across tools; Codex/Cursor double-scanning `~/.agents/skills`. | **Core + Thin Adapters** deploy one `42`-line source of truth (`<= 75` lines hard budget) to 4 hosts + `harness skills dedupe` & `doctor` checks. |
+| **Cross-Host Drift & Skill Duplication** | Copy-pasting giant `CLAUDE.md` / `AGENTS.md` files across tools; Codex/Cursor double-scanning `~/.agents/skills`. | **Core + Thin Adapters** deploy one `45`-line source of truth (`<= 75` lines hard budget) to 4 hosts + `harness skills dedupe` & `doctor` checks. |
 | **Uncontrolled "Self-Evolving" Black Boxes** | Frameworks silently mutate system prompts or append unvetted memories until context bloats and false positives spike. | **Governed RSI (`Observe → Propose → Eval-Gate → Promote / Rollback`)**: hooks only *observe*; every promotion must pass deterministic secret, token-budget, regression, and anti-FPR gates with one-command rollback. |
 
-### What's New in `v5.1.0`
+### What's New in `v5.2.0`
 
-- **Upgraded 6-Clause Bilingual `§1 Output Contract` (`42L <= 75L`)**: Refines `core/rules/global.{core,zh-CN}.md` with Decision Budget reply scaling, dual-track progress/status anchors (`✅ · 🟡 · ⬜` + standalone `🔴` blocker line), structured synthesis with blocking questions strictly last, load-bearing information floor (`path:line`, negations, numbers, verbatim errors), anti-fluff blacklist, and automatic Escape Hatch for deliverables and safety confirmations.
-- **Zero-Tax Delivery & Compaction Re-Anchor ([ADR-0005](./docs/adr/0005-zero-tax-output-contract-delivery.md))**: Appends a single-line Output Contract re-anchor inside the existing `H04` `PostCompact` banner instead of per-turn `UserPromptSubmit` style injection — zero per-turn token tax, zero new flags, full 4-host parity.
-- **Deterministic Two-Layer Output Contract Evals**: Adds a zero-dependency bilingual 5-check evaluator (`evals/output-contract.js`) wired into Layer 1 (`npm run eval`, `24/24` / `100%` fixture accuracy) and Layer 2 (`npm run eval:live`, per-task Output Tokens & Output Contract Compliance Rate without LLM judging).
+- **Bilingual `§2` First-Principles Gate (`45L <= 50L`) ([ADR-0006](./docs/adr/0006-gated-first-principles-and-loop-breaker.md))**: Adds a selective **First-Principles Gate** to `core/rules/global.{core,zh-CN}.md` that keeps routine work on `§3.1 Search-First` reuse and activates only when stuck/failing repeatedly, making high-stakes/irreversible architectural choices, or confronting heavy inherited conventions — guiding a solution-free goal, verified facts vs. unchecked assumptions, **Minimum Baseline** comparison, cheapest validation of the riskiest assumption, and explicit questioning of inherited limits.
+- **Deterministic `H03` Stuck-Circuit Breaker (Non-Blocking, Zero Daily Tax)**: Preserves the 5-identical-call check while adding semantic failure-streak (`>= 3` matching error category/target) and same-file edit-failure thrash (`>= 3` cycles) detection, emitting at most one concise 3-line `[Loop Warning]` first-principles reset per `PostToolUse` with `#3/#5/#7` cooldown throttling, immediate reset on passing verification/compaction/session-end, and full 4-host parity.
+- **Zero-Idle-Cost Starter Templates & Expanded Layer 1 Evals**: Adds lightweight solution-free goal, **Minimum Baseline** delta, and riskiest-assumption validation prompts to `core/templates/docs/{PRD,DECISIONS}.md` (zero mutations to existing project docs), plus Layer 1 scenarios `CTX-04`, `CTX-05`, and `FP-07` (`32` total scenarios: `5/5` continuity, `0/7` benign FPR including normal red-red-green TDD).
 
 ---
 
@@ -44,7 +45,7 @@ Modern AI coding agents fail in predictable, boring ways — not because the fro
 
 ```mermaid
 flowchart LR
-    CORE["Core Engine (Zero-Dep Node >= 20)<br/>• global.core.md (42L, <=75L budget)<br/>• Guards H08–H15 & SF01–SF04<br/>• Memory Vault & Session Snapshots<br/>• Governed RSI (core/evolve/)"]
+    CORE["Core Engine (Zero-Dep Node >= 20)<br/>• global.core.md (45L, <=75L budget)<br/>• Guards H03, H08–H15 & SF01–SF04<br/>• Memory Vault & Session Snapshots<br/>• Governed RSI (core/evolve/)"]
 
     CORE --> CLAUDE["Claude Code Adapter<br/>~/.claude/{CLAUDE.md,settings.json}<br/>7 lifecycle events (Zod contract)"]
     CORE --> CODEX["Codex Adapter<br/>~/.codex/{AGENTS.md,hooks.json}<br/>8 native events + git pre-commit"]
@@ -85,12 +86,13 @@ We feed an identical **30-session mixed observation stream** (3 valid recurring 
 | --- | ---: | ---: | ---: | ---: |
 | **Recurring Domain Mistakes Converged** (3 valid) | 0% (0/3) | 0% (0/3) | 100% (3/3) | **100% (3/3)** |
 | **Bad / Toxic Proposals Rejected** (17 bad) | n/a | n/a | 0% (0/17) | **100% (17/17)** |
-| **Post-Evolution Benign FPR** (lower is better) | 0% (0/6) | 0% (0/6) | **33.3% (2/6)** | **0% (0/6)** |
+| **Post-Evolution Benign FPR** (lower is better) | 0% (0/7) | 0% (0/7) | **33.3% (2/6)** | **0% (0/6)** |
 | **Raw Secrets Leaked into Active Memory** | 0 | 0 | **2 file(s)** | **0** |
 | **SessionStart Context Bloat Added** | +0 tok | +0 tok | **+3,718 tok** (15 instincts) | **+36 tok** (1 instinct · **103× leaner**) |
-| **Static Guardrail Recall / Benign FPR** (29 cases) | 0% / 0% | 100% / 0% | — | **100% / 0%** |
+| **Static Guardrail Recall / Benign FPR** (32 cases) | 0% / 0% (0/7) | 100% / 0% (0/7) | — | **100% / 0% (0/7)** |
+| **Compaction, Continuity & Stuck-Circuit Breaker** (5 cases) | 0% (0/5) | 100% (5/5) | — | **100% (5/5)** |
 | **Output Contract Deterministic Benchmark** (24 bilingual fixtures) | — | **100% (24/24)** | — | **100% (24/24)** |
-| **Always-On Rules Budget & Hook Latency (`p95`)** | 0 L / 0 ms | 42 L (~1,850 tok) / 0.46 ms | — | **42 L (~1,850 tok) / 0.31 ms** |
+| **Always-On Rules Budget & Hook Latency (`p95`)** | 0 L / 0 ms | 45 L (~2,067 tok) / 0.29 ms | — | **45 L (~2,067 tok) / 0.33 ms** |
 
 > **Key takeaway**: Static harnesses cannot learn repo-specific pitfalls across sessions (`0/3`), while ungoverned black-box auto-RSI learns them at the cost of **103× context bloat**, **33.3% false positives on `npm test`/`git status`**, and **raw credential leaks**. Governed RSI converges the valid fixes while holding FPR and secret leaks strictly at `0`.
 

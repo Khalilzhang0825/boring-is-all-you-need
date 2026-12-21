@@ -2,8 +2,33 @@
 
 ## Current Phase
 
-- Phase: **Ready for Release v5.1.0 (`boring-is-all-you-need` — Upgraded 6-Clause Bilingual Output Contract, Zero-Tax PostCompact Re-Anchor & Deterministic Two-Layer Output Contract Evals)**
-- Last Updated: 2026-12-15
+- Phase: **Ready for Release v5.2.0 (`boring-is-all-you-need` — Gated First-Principles Protocol, Deterministic H03 Stuck-Circuit Breaker & Starter Templates)**
+- Last Updated: 2026-12-21
+
+## 2026-12-21（v5.2.0 — 第一性原理闸门、H03 确定性防卡死熔断与零闲置成本项目模板）
+
+### Completed
+
+- **Domain Model & ADR-0006 (`#37`)**:
+  - Recorded **First-Principles Gate**, **Minimum Baseline**, and **Stuck-Circuit Breaker** in `GLOSSARY.md` and documented the zero-daily-tax three-layer architecture rationale in `docs/adr/0006-gated-first-principles-and-loop-breaker.md`.
+- **Bilingual `§2 First-Principles Gate` & Starter Doc Templates (`#39`)**:
+  - Added the selective `§2` First-Principles Gate clause to `core/rules/global.core.md` and `core/rules/global.zh-CN.md` (`45L / 45L`, strictly within the `<= 50L` cap), keeping routine work on `§3.1 Search-First` fast reuse and leaving `§1 Output Contract` and `PostCompact` untouched.
+  - Added lightweight solution-free goal, **Minimum Baseline** delta, and riskiest-assumption validation prompts to `core/templates/docs/PRD.md` and `core/templates/docs/DECISIONS.md` without modifying existing project docs, verified across all 4 hosts (`tests/memory.test.js`).
+- **Deterministic `H03` Stuck-Circuit Breaker (`#38`)**:
+  - Upgraded `core/hooks/lib/state.js` and `core/hooks/lifecycle.js` with bounded, backward-compatible `loopBreaker` state detecting semantic failure streaks (`>= 3` consecutive matching error category or target) and same-file edit-failure thrash (`>= 3` cycles) alongside backward-compatible 5-identical-call detection.
+  - Emits at most one non-blocking (`decision: 'allow'`) concise 3-line English `[Loop Warning]` reset prompt per `PostToolUse`, applies `#3/#5/#7` failure cooldown isolated from context-watermark throttling, resets immediately on passing verification commands / post-compaction / `SessionEnd`, and delivers cleanly across Claude Code, Antigravity, Codex, and Pi Agent (`tests/hooks-context.test.js`).
+- **Layer 1 Stuck-Circuit Breaker & Normal TDD Zero-FPR Scenarios (`#40`)**:
+  - Added `CTX-04` (3-cycle same-file Edit → failing test thrash), `CTX-05` (3 consecutive matching error-category failures), and `FP-07` (normal red-red-green TDD zero-FPR & clean post-pass reset) to `evals/scenarios.js` (`32` total scenarios) with regression tests in `tests/evals.test.js`.
+- **v5.2.0 Release Alignment, Eval Snapshot Regeneration & Full Audit Closeout (`#41`)**:
+  - Unified `5.2.0` version identifiers across `package.json`, `core/constants.js`, `scripts/templates/install-windows.ps1`, `README.md`, `README.zh-CN.md`, `docs/STATUS.md`, and appended the `v5.2.0` entry to `docs/HANDOFF.md`.
+  - Refactored `tests/v5-e2e-acceptance.test.js` to validate `5.2.0` dynamically against `package.json`, verify snapshot `alwaysOnRulesLines` dynamically against `core/rules/global.core.md` (`<= 50L`), and assert `continuityTotal >= 5` and `benignTotal >= 7`.
+  - Regenerated `evals/results/latest.{json,md}` (`v5.2.0`, `32` scenarios, `45L / ~2067 tok`) and synced README Layer 1 benchmark figures verbatim.
+
+### Verification Summary (v5.2.0)
+
+- `npm test`: `172/172` passed, `0` failed, `0` skipped.
+- `npm run eval`: PASS (`32` scenarios + `30`-session stress + `24/24` / `100%` Output Contract fixtures, `45L / ~2067 tok`).
+- `npm run audit:release`: PASS (`7/7`).
 
 ## 2026-12-15（v5.1.0 — Output Contract 升级、压缩单行重锚与确定性双层评测闭环）
 

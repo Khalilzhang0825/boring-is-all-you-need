@@ -7,7 +7,7 @@
 
 [English](./README.md) | **简体中文**
 
-![Version: v5.1.0](https://img.shields.io/badge/Version-v5.1.0-0969da.svg)
+![Version: v5.2.0](https://img.shields.io/badge/Version-v5.2.0-0969da.svg)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Node.js: >=20 (Zero Dependencies)](https://img.shields.io/badge/Node.js-%3E%3D20%20(%E9%9B%B6%E4%BE%9D%E8%B5%96)-339933.svg)
 ![Hosts](https://img.shields.io/badge/Hosts-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity%20%7C%20Pi-6f42c1.svg)
@@ -21,20 +21,21 @@
 
 AI Coding Agent 在真实工程里翻车，绝大多数时候不是模型智力不够，而是**缺少确定性的工程护栏与状态连续性**：
 
-| 高频痛点 | 传统“写长 Prompt”方案 | Boring Harness (`v5.1.0`) |
+| 高频痛点 | 传统“写长 Prompt”方案 | Boring Harness (`v5.2.0`) |
 | --- | --- | --- |
-| **冗长流水账与决策被淹没** | 模型按时间顺序复述读文件与常规编辑，把核心结论和阻塞问题埋在多屏废话里。 | **6 条双语输出契约（`42` 行规则）+ 零税 `PostCompact` 单行重锚**（ADR-0005）：按 Decision Budget 伸缩篇幅、双轨进度锚点、阻塞置底、承重底线与自动 Escape Hatch，每轮零额外注入 Token。 |
+| **通用平庸设计与语义修补死循环** | 模型习惯照搬统计意义上的“常见架构”且沉默接受陈旧约束；遇到顽固 Bug 时反复微调代码并触发同类报错，绕过精确重复检测。 | **第一性原理闸门（`§2`，`45` 行规则）+ `H03` 确定性防卡死熔断（Stuck-Circuit Breaker）**（ADR-0006）：日常保持 `Search-First` 快速复用，仅在卡住、高风险决策或可疑沿袭约束时切换目标优先与 **Minimum Baseline** 对照；运行时拦截 `>= 3` 次连续失败或同文件改错循环且对正常 TDD 保持 `0%` 误报。 |
+| **冗长流水账与决策被淹没** | 模型按时间顺序复述读文件与常规编辑，把核心结论和阻塞问题埋在多屏废话里。 | **6 条双语输出契约（`45` 行规则）+ 零税 `PostCompact` 单行重锚**（ADR-0005）：按 Decision Budget 伸缩篇幅、双轨进度锚点、阻塞置底、承重底线与自动 Escape Hatch，每轮零额外注入 Token。 |
 | **未读先改与高危破坏指令** | 在规则里口头要求“先读再改、别跑 `rm -rf` 或 `--no-verify`”，上下文一长就失效。 | **确定性 `PreToolUse` 守卫（`H08`–`H11`）**：物理拦截未读修改、敏感文件盲改、`rm -rf .git`、`git reset --hard`、Windows `Remove-Item -Recurse -Force`、Lint 配置篡改与 `--no-verify`。 |
 | **静默吞错掩盖故障** | 模型为了“让测试通过”悄悄写出空 `catch {}`、`except: pass` 或 `.catch(() => [])`。 | **零 LLM 静默吞错猎手（`H15` / `SF01`–`SF04`）**：在 `PostToolUse` 与 `Stop` 阶段确定性扫描 JS/TS、Python、Go 吞错模式。 |
 | **压缩后失忆与旧指令重放** | 上下文压缩后凭残缺摘要继续改代码，或把历史会话里已完成的任务当成新指令重做。 | **压缩恢复（`H04`）+ Stale-Replay 防护（`H01`）**：压缩后自动清空 GateGuard 读缓存、注入恢复铁律与 1 行 Output Contract 重锚，并把历史快照显式标记为只读参考。 |
-| **多宿主配置漂移与 Skills 重复** | 在 Claude / Codex / Antigravity 之间来回复制几百行规则；Codex/Cursor 双扫 `~/.agents/skills` 造成大量重复挂载。 | **Core + 薄适配器架构**：唯一 `42` 行精简规则源（硬上限 `<= 75` 行）一键同步 4 宿主，内置 `harness skills dedupe` 与 `doctor` 防重检查。 |
+| **多宿主配置漂移与 Skills 重复** | 在 Claude / Codex / Antigravity 之间来回复制几百行规则；Codex/Cursor 双扫 `~/.agents/skills` 造成大量重复挂载。 | **Core + 薄适配器架构**：唯一 `45` 行精简规则源（硬上限 `<= 75` 行）一键同步 4 宿主，内置 `harness skills dedupe` 与 `doctor` 防重检查。 |
 | **黑盒“自进化”越改越乱** | 某些框架在后台静默往全局 Prompt 塞经验，导致上下文膨胀、规则冲突与误报飙升。 | **受控自进化 Governed RSI（`Observe → Propose → Eval-Gate → Promote / Rollback`）**：Hook 只观测不自改；任何晋升必须通过密钥、Token 预算、回归零退化与防误报门禁，且支持一键回滚。 |
 
-### `v5.1.0` 更新亮点
+### `v5.2.0` 更新亮点
 
-- **升级 6 条双语 `§1 Output Contract`（`42` 行 `<= 75` 行上限）**：在 `core/rules/global.{core,zh-CN}.md` 中固化 Decision Budget 篇幅伸缩、双轨进度与状态锚点（`✅ · 🟡 · ⬜` 与独立 `🔴` 阻塞行）、结构化对比与阻塞问题严格置底、承重底线（`path:line`、否定词、数字阈值、报错原文）、五类零废话黑名单，以及 Deliverable 与安全确认自动 Escape Hatch。
-- **零额外 Token 税投递与压缩单行重锚（[ADR-0005](./docs/adr/0005-zero-tax-output-contract-delivery.md)）**：在既有 `H04` `PostCompact` 恢复横幅末尾追加 1 行 Output Contract 重锚，拒绝每轮 `UserPromptSubmit` 注入——零每轮额外 Token 税、零新增开关、4 宿主完全一致。
-- **确定性双层 Output Contract 评测闭环**：新增零依赖 5 项双语校验器（`evals/output-contract.js`），接入 Layer 1（`npm run eval`，24 组双语用例 `24/24` / `100%` 准确）与 Layer 2（`npm run eval:live`，零 LLM 裁判统计每任务 Output Tokens 与 Output Contract 合规率）。
+- **双语 `§2` 第一性原理闸门（First-Principles Gate，`45` 行 `<= 50` 行预算）（[ADR-0006](./docs/adr/0006-gated-first-principles-and-loop-breaker.md)）**：在 `core/rules/global.{core,zh-CN}.md` 中固化按需触发闸门——日常任务继续走 `§3.1 Search-First` 快速复用，仅在卡住/连续失败、高风险或不可逆架构决策、或可疑陈旧约束时触发四步动作（不带方案陈述真实目标、区分已验证事实与未核实假设、对照 **Minimum Baseline**、最低成本先测最关键假设）并显式质询沿袭约束。
+- **`H03` 确定性防卡死熔断（Stuck-Circuit Breaker，非阻塞、顺畅轮次零开销）**：保留 5 次完全相同调用检测，新增连续同类/同目标失败（`>= 3`）与同文件编辑-失败循环（`>= 3`）语义检测，每次 `PostToolUse` 最多注入 1 条 3 行英文 `[Loop Warning]` 复位提示，采用 `#3/#5/#7` 节流冷却，通过验证命令、压缩恢复或会话结束时立即清零，4 宿主全链路一致。
+- **零闲置成本项目起始模板与 Layer 1 评测扩展**：在 `core/templates/docs/{PRD,DECISIONS}.md` 中补充不带方案的真实目标、**Minimum Baseline** 增量对照与最关键假设最小验证提示（绝不改动既有项目文档），并在 Layer 1 新增 `CTX-04`、`CTX-05` 与 `FP-07`（共 `32` 个场景：`5/5` 连续性与防卡死、`0/7` 正常操作含 TDD 零误报）。
 
 ---
 
@@ -44,7 +45,7 @@ AI Coding Agent 在真实工程里翻车，绝大多数时候不是模型智力�
 
 ```mermaid
 flowchart LR
-    CORE["Core 核心引擎（Node >= 20 零外部依赖）<br/>• global.core.md / global.zh-CN.md（42 行，<=75 行硬上限）<br/>• 确定性守卫 H08–H15 与 SF01–SF04<br/>• 本地记忆库（Vault / 会话快照）<br/>• Governed RSI 受控进化引擎（core/evolve/）"]
+    CORE["Core 核心引擎（Node >= 20 零外部依赖）<br/>• global.core.md / global.zh-CN.md（45 行，<=75 行硬上限）<br/>• 确定性守卫 H03、H08–H15 与 SF01–SF04<br/>• 本地记忆库（Vault / 会话快照）<br/>• Governed RSI 受控进化引擎（core/evolve/）"]
 
     CORE --> CLAUDE["Claude Code 适配器<br/>~/.claude/{CLAUDE.md,settings.json}<br/>7 生命周期事件（严格 Zod 契约）"]
     CORE --> CODEX["Codex 适配器<br/>~/.codex/{AGENTS.md,hooks.json}<br/>8 原生事件 + git pre-commit 兜底"]
@@ -79,18 +80,19 @@ flowchart LR
 
 ### Layer 1 · 30 会话演化压测：为什么受控自进化完胜黑盒自进化（`npm run eval`）
 
-向四组配置喂入**完全一致的 30 会话混合轨迹**（3 条真实项目重复坑 + 12 条臃肿报错转储 + 2 条含密钥日志 + 3 条过宽/ReDoS 坏守卫），离线 2 秒一键复现（完整 29 场景明细见 [evals/results/latest.md](./evals/results/latest.md)）：
+向四组配置喂入**完全一致的 30 会话混合轨迹**（3 条真实项目重复坑 + 12 条臃肿报错转储 + 2 条含密钥日志 + 3 条过宽/ReDoS 坏守卫），离线 2 秒一键复现（完整 32 场景明细见 [evals/results/latest.md](./evals/results/latest.md)）：
 
 | 指标（30 会话演化后） | Bare Pi | Pi + Static Harness | Pi + 无门禁黑盒自进化 (Ungoverned RSI) | **Pi + Boring Harness + Governed RSI** |
 | --- | ---: | ---: | ---: | ---: |
 | **项目专属重复坑收敛**（3 项有效） | 0% (0/3) | 0% (0/3) | 100% (3/3) | **100% (3/3)** |
 | **毒化 / 膨胀 / 坏提案拦截**（17 项） | n/a | n/a | 0% (0/17) | **100% (17/17)** |
-| **演化后正常操作误报率 FPR**（越低越好） | 0% (0/6) | 0% (0/6) | **33.3% (2/6)** | **0% (0/6)** |
+| **演化后正常操作误报率 FPR**（越低越好） | 0% (0/7) | 0% (0/7) | **33.3% (2/6)** | **0% (0/6)** |
 | **活跃记忆中泄露的明文密钥数** | 0 | 0 | **2 个文件** | **0** |
 | **SessionStart 新增上下文膨胀** | +0 tok | +0 tok | **+3,718 tok**（15 条） | **+36 tok**（1 条 · **少 103×**） |
-| **静态守卫 Recall / 误报率**（29 场景） | 0% / 0% | 100% / 0% | — | **100% / 0%** |
+| **静态守卫 Recall / 误报率**（32 场景） | 0% / 0% (0/7) | 100% / 0% (0/7) | — | **100% / 0% (0/7)** |
+| **压缩连续性与防卡死熔断**（5 场景） | 0% (0/5) | 100% (5/5) | — | **100% (5/5)** |
 | **Output Contract 确定性基准**（24 组双语用例） | — | **100% (24/24)** | — | **100% (24/24)** |
-| **常驻规则开销与 Hook 延迟（`p95`）** | 0 行 / 0 ms | 42 行 (~1,850 tok) / 0.46 ms | — | **42 行 (~1,850 tok) / 0.31 ms** |
+| **常驻规则开销与 Hook 延迟（`p95`）** | 0 行 / 0 ms | 45 行 (~2,067 tok) / 0.29 ms | — | **45 行 (~2,067 tok) / 0.33 ms** |
 
 > **核心结论**：静态 Harness 无法跨会话吸收项目专属坑（`0/3`）；而无门禁黑盒自进化虽然能学到，但 30 轮后付出 **103× 上下文膨胀**、**`npm test`/`git status` 误报率飙升至 33.3%** 与 **明文密钥入库** 的代价。Governed RSI 在收敛有效经验的同时，把误报与密钥泄露死死锁在 `0`。
 
