@@ -32,6 +32,21 @@ function getNumberedClauses(sectionText) {
     .filter((line) => /^\d+\.\s+/.test(line));
 }
 
+function extractNumberedClauseBlock(sectionText, clauseNumber) {
+  const lines = sectionText.split(/\r?\n/);
+  const startRe = new RegExp(`^\\s*${clauseNumber}\\.\\s+`);
+  const nextRe = /^\s*\d+\.\s+/;
+  const startIdx = lines.findIndex((line) => startRe.test(line));
+  assert.ok(startIdx !== -1, `Missing numbered clause ${clauseNumber}`);
+  const block = [lines[startIdx]];
+  for (let i = startIdx + 1; i < lines.length; i += 1) {
+    if (nextRe.test(lines[i])) break;
+    if (lines[i].trim() === '' && block.length > 0) break;
+    block.push(lines[i]);
+  }
+  return block.join('\n');
+}
+
 function makeSandbox(t, prefix = 'harness-mem-test-') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const dataDir = path.join(root, 'data');
@@ -52,10 +67,11 @@ function makeSandbox(t, prefix = 'harness-mem-test-') {
   };
 }
 
-test('global.core.md and global.zh-CN.md are strictly <= 50 lines, neutral, and implement all 6 Output Contract clauses', () => {
+test('global.core.md and global.zh-CN.md are strictly <= 50 lines, neutral, and implement all 6 Output Contract clauses plus §2 First-Principles Gate', () => {
   const enPath = path.join(REPO_ROOT, 'core', 'rules', 'global.core.md');
   const enRaw = fs.readFileSync(enPath, 'utf8');
   const enLines = (enRaw.match(/\n/g) || []).length;
+  assert.ok(enLines <= 46, `Expected EN <= 46 lines target, got ${enLines}`);
   assert.ok(enLines <= 50, `Expected EN <= 50 lines, got ${enLines}`);
   assert.ok(enLines <= CORE_RULES_MAX_LINES, `Expected EN <= ${CORE_RULES_MAX_LINES} lines, got ${enLines}`);
   assert.equal(/khalil/i.test(enRaw), false, 'global.core.md must not hardcode personal names');
@@ -101,11 +117,32 @@ test('global.core.md and global.zh-CN.md are strictly <= 50 lines, neutral, and 
   assert.match(enClauses[5], /trade-offs/i);
   assert.match(enClauses[5], /next turn/i);
 
+  // Verify EN §2 contains clause 5 First-Principles Gate covering all required elements
+  const enSec2 = extractSection(enRaw, '## §2', '## §3');
+  const enSec2Clauses = getNumberedClauses(enSec2);
+  assert.equal(enSec2Clauses.length, 5, `Expected 5 clauses in EN §2, got ${enSec2Clauses.length}`);
+  const enFpClause = extractNumberedClauseBlock(enSec2, 5);
+  assert.match(enFpClause, /First-Principles Gate/);
+  assert.match(enFpClause, /§3\.1\s+Search-First/i);
+  assert.match(enFpClause, /routine/i);
+  assert.match(enFpClause, /stuck|repeatedly failing/i);
+  assert.match(enFpClause, /high-stakes.*irreversible/i);
+  assert.match(enFpClause, /inherited conventions\/constraints|inherited constraints/i);
+  assert.match(enFpClause, /disproportionate complexity/i);
+  assert.match(enFpClause, /real goal without naming a solution/i);
+  assert.match(enFpClause, /verified facts.*read\/run evidence.*unchecked assumptions/i);
+  assert.match(enFpClause, /Minimum Baseline/);
+  assert.match(enFpClause, /riskiest assumption.*cheapest (?:test|check)/i);
+  assert.match(enFpClause, /flag questionable inherited limits|flag questionable/i);
+  assert.match(enFpClause, /silently copying generic patterns/i);
+
   const zhPath = path.join(REPO_ROOT, 'core', 'rules', 'global.zh-CN.md');
   const zhRaw = fs.readFileSync(zhPath, 'utf8');
   const zhLines = (zhRaw.match(/\n/g) || []).length;
+  assert.ok(zhLines <= 46, `Expected zh-CN <= 46 lines target, got ${zhLines}`);
   assert.ok(zhLines <= 50, `Expected zh-CN <= 50 lines, got ${zhLines}`);
   assert.ok(zhLines <= CORE_RULES_MAX_LINES, `Expected zh-CN <= ${CORE_RULES_MAX_LINES} lines, got ${zhLines}`);
+  assert.equal(enLines, zhLines, `Expected EN (${enLines}L) and zh-CN (${zhLines}L) global rules to stay line-aligned`);
   assert.equal(/khalil/i.test(zhRaw), false, 'global.zh-CN.md must not hardcode personal names');
   assert.equal(/\/(?:Users|home)\/[a-z0-9._-]+\/|[A-Z]:\\Users\\[a-z0-9._-]+\\/i.test(zhRaw), false, 'global.zh-CN.md must not contain local user paths');
   assert.ok(zhRaw.includes('§1') && zhRaw.includes('§2') && zhRaw.includes('§3') && zhRaw.includes('§4') && zhRaw.includes('§5') && zhRaw.includes('认领'));
@@ -142,6 +179,25 @@ test('global.core.md and global.zh-CN.md are strictly <= 50 lines, neutral, and 
   assert.match(zhClauses[5], /大白话/);
   assert.match(zhClauses[5], /权衡/);
   assert.match(zhClauses[5], /自动恢复/);
+
+  // Verify zh-CN §2 contains semantically 1:1 clause 5 First-Principles Gate
+  const zhSec2 = extractSection(zhRaw, '## §2', '## §3');
+  const zhSec2Clauses = getNumberedClauses(zhSec2);
+  assert.equal(zhSec2Clauses.length, 5, `Expected 5 clauses in zh-CN §2, got ${zhSec2Clauses.length}`);
+  const zhFpClause = extractNumberedClauseBlock(zhSec2, 5);
+  assert.match(zhFpClause, /First-Principles Gate/);
+  assert.match(zhFpClause, /§3\.1\s+Search-First/);
+  assert.match(zhFpClause, /日常|常规/);
+  assert.match(zhFpClause, /卡住|连续失败/);
+  assert.match(zhFpClause, /高风险.*不可逆/);
+  assert.match(zhFpClause, /不成比例复杂度/);
+  assert.match(zhFpClause, /沿袭惯例|沿袭约束/);
+  assert.match(zhFpClause, /不带.*方案.*真实目标/);
+  assert.match(zhFpClause, /已验证事实.*实读\/实跑证据.*未核实假设/);
+  assert.match(zhFpClause, /Minimum Baseline/);
+  assert.match(zhFpClause, /最低成本测试.*最关键.*假设/);
+  assert.match(zhFpClause, /沿袭限制|既有约束/);
+  assert.match(zhFpClause, /绝不沉默照搬/);
 });
 
 test('all 4 host adapters (Claude Code, Antigravity, Codex, Pi Agent) load upgraded Output Contract rules in EN and zh-CN without single-host style files', (t) => {
@@ -193,6 +249,9 @@ test('all 4 host adapters (Claude Code, Antigravity, Codex, Pi Agent) load upgra
       const sec1 = extractSection(rulesOp.content, '## §1', '## §2');
       assert.equal(getNumberedClauses(sec1).length, 6, `${host.name} (${mode.label}) must load all 6 Output Contract clauses`);
       assert.ok(sec1.includes('Decision Budget') && sec1.includes('Escape Hatch') && sec1.includes('> 📎'));
+      const sec2 = extractSection(rulesOp.content, '## §2', '## §3');
+      assert.equal(getNumberedClauses(sec2).length, 5, `${host.name} (${mode.label}) must load all 5 §2 clauses including First-Principles Gate`);
+      assert.ok(sec2.includes('First-Principles Gate') && sec2.includes('Minimum Baseline'), `${host.name} (${mode.label}) must load First-Principles Gate in §2`);
 
       // Verify inspectStatus recognizes the deployed rules file as matching
       fs.mkdirSync(path.dirname(rulesOp.targetPath), { recursive: true });
@@ -215,16 +274,29 @@ test('all 4 host adapters (Claude Code, Antigravity, Codex, Pi Agent) load upgra
   }
 });
 
-test('starter doc templates exist in core/templates/docs/', () => {
+test('starter doc templates exist in core/templates/docs/ and include First-Principles prompts', () => {
   const required = ['PRD.md', 'SPEC.md', 'STATUS.md', 'DECISIONS.md', 'HANDOFF.md'];
   for (const name of required) {
     const filePath = path.join(REPO_ROOT, 'core', 'templates', 'docs', name);
     assert.ok(fs.existsSync(filePath), `Missing template ${name}`);
     const content = fs.readFileSync(filePath, 'utf8');
     assert.ok(content.trim().length > 20, `Template ${name} is unexpectedly empty`);
+    assert.equal(/khalil/i.test(content), false, `Template ${name} must not hardcode personal names`);
+    assert.equal(/\/(?:Users|home)\/[a-z0-9._-]+\/|[A-Z]:\\Users\\[a-z0-9._-]+\\/i.test(content), false, `Template ${name} must not contain local user paths`);
   }
   const statusTemplate = fs.readFileSync(path.join(REPO_ROOT, 'core', 'templates', 'docs', 'STATUS.md'), 'utf8');
   assert.ok(statusTemplate.includes('并行认领'), 'STATUS.md template must align with multi-agent claim rule');
+
+  const prdTemplate = fs.readFileSync(path.join(REPO_ROOT, 'core', 'templates', 'docs', 'PRD.md'), 'utf8');
+  assert.match(prdTemplate, /真实目标/, 'PRD.md template must prompt for a real goal');
+  assert.match(prdTemplate, /不预设具体方案|不带具体方案/, 'PRD.md template must prompt for a solution-free real goal');
+  assert.match(prdTemplate, /Minimum Baseline/, 'PRD.md template must include a Minimum Baseline scope check');
+
+  const decisionsTemplate = fs.readFileSync(path.join(REPO_ROOT, 'core', 'templates', 'docs', 'DECISIONS.md'), 'utf8');
+  assert.match(decisionsTemplate, /Minimum Baseline/, 'DECISIONS.md template must compare against Minimum Baseline');
+  assert.match(decisionsTemplate, /增量|Delta/, 'DECISIONS.md template must prompt for proposed delta over Minimum Baseline');
+  assert.match(decisionsTemplate, /最关键假设|Riskiest Assumption/i, 'DECISIONS.md template must prompt for the riskiest assumption');
+  assert.match(decisionsTemplate, /最低成本验证|Cheapest Test/i, 'DECISIONS.md template must prompt for the cheapest validation test');
 });
 
 test('resolveDataDir and resolveProjectIdentity handle git repos, worktrees, and non-git dirs', (t) => {

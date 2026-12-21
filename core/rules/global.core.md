@@ -17,6 +17,9 @@
 2. **Single Source of Truth**: Keep `docs/{PRD,SPEC,STATUS,DECISIONS,HANDOFF}.md` as the primary archive for non-trivial projects; skip empty boilerplate for trivial one-file fixes.
 3. **Update Rhythm**: Read `docs/STATUS.md` and `docs/HANDOFF.md` before starting; update `STATUS.md` and append to `HANDOFF.md` at milestones or handoffs (append-only; never rewrite others' entries).
 4. **Post-Compaction Recovery**: After context compaction or session resume, re-read `docs/STATUS.md`, `docs/HANDOFF.md`, and verify `git status` before proceeding—never rely on summary memory alone.
+5. **First-Principles Gate**: Keep routine work on `§3.1 Search-First` fast reuse; trigger this gate only when (1) stuck or repeatedly failing, (2) making high-stakes or irreversible architectural choices, or (3) facing inherited conventions/constraints that add disproportionate complexity without a clear current reason.
+   - **Four Moves**: State the real goal without naming a solution → separate verified facts (read/run evidence) from unchecked assumptions → compare against a **Minimum Baseline** before adding complexity → validate the single riskiest assumption with the cheapest test first.
+   - **Challenge Inherited Limits**: Explicitly flag questionable inherited limits or legacy constraints rather than silently copying generic patterns.
 
 ## §3 Code Craftsmanship (Search-First, Minimal Code & Zero Silent Failures)
 
