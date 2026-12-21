@@ -67,3 +67,17 @@ _Avoid_: Override flag, verbose mode, bypass
 **Deliverable**:
 Any durable artifact written outside the chat turn—such as source code, comments, documentation, commits, PR descriptions, handoff records, or memory entries—which remains complete and exempt from chat-level compression via the **Escape Hatch**.
 _Avoid_: Output, file write, chat artifact
+
+## Reasoning & Loop Recovery
+
+**First-Principles Gate**:
+The selective activation rule that keeps routine work on fast reuse and switches to goal-first, fact-versus-assumption decomposition only when stuck, making high-stakes or irreversible choices, or confronting unexplained inherited conventions.
+_Avoid_: Always-on first principles, deep-thinking mode, reasoning prompt
+
+**Minimum Baseline**:
+The simplest viable solution derived solely from verified facts and a solution-free goal, used to expose how much of a proposed design is genuine need versus inherited habit.
+_Avoid_: MVP, quick hack, boilerplate
+
+**Stuck-Circuit Breaker**:
+The non-blocking runtime safeguard that detects repeated tool or edit-failure thrashing, prompts a one-shot reset from verified facts and a minimal diagnostic test, and resets immediately upon verified progress.
+_Avoid_: Retry limit, loop blocker, watchdog
