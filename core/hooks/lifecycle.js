@@ -11,18 +11,19 @@ const { redactPotentialSecrets, redactSecretsInValue } = require('../memory/secr
 const { classifyErrorCategory } = require('../memory/instincts');
 const { isHookEnabled, resolveHookProfile } = require('./lib/flags');
 const {
-  MAX_LOOP_BREAKER_FILES,
-  normalizeLoopBreakerState,
   resetLoopBreakerState,
   computeToolSignature,
   pushRecentTool,
-  hasToolLoop,
   appendUniqueFile,
   flushPendingContext,
 } = require('./lib/state');
+const {
+  EDIT_TOOLS,
+  isVerificationCommand,
+  evaluateStuckCircuitBreaker,
+} = require('./lib/loop-breaker');
 const { routeSkills } = require('./lib/skill-router');
 
-const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'apply_patch', 'ApplyPatch']);
 const COMPACT_INTERVAL_TOKENS = 60000;
 const FALLBACK_COMPACT_FIRST = 50;
 const FALLBACK_COMPACT_STEP = 25;
@@ -715,234 +716,6 @@ function extractRuleId(guardResult, text = '') {
       ? `${tagMatch[1].toUpperCase()}/${tagMatch[2]}`
       : tagMatch[1].toUpperCase();
   }
-  return '';
-}
-
-const VERIFICATION_CMD_RE =
-  /(?:^|[;&|]\s*)(?:(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|lint|typecheck|check|build|verify))|node\s+--test|npx\s+(?:vitest|jest|mocha|tsc|eslint|biome)|vitest|jest|mocha|pytest|python3?\s+-m\s+(?:pytest|unittest|py_compile)|go\s+(?:test|vet|build)|cargo\s+(?:test|check|clippy)|tsc\b|eslint\b|biome\s+check|ruff\s+check|make\s+(?:test|check))\b/i;
-
-function isVerificationCommand(command) {
-  return VERIFICATION_CMD_RE.test(String(command || '').trim());
-}
-
-function extractEventFilePath(event) {
-  const ti = event && event.toolInput && typeof event.toolInput === 'object' ? event.toolInput : {};
-  const raw = ti.filePath || ti.file_path || ti.path || (Array.isArray(ti.filePaths) ? ti.filePaths[0] : '');
-  if (typeof raw !== 'string' || !raw.trim()) {
-    return '';
-  }
-  return path.resolve((event && event.cwd) || process.cwd(), raw.trim());
-}
-
-function extractEventCommand(event) {
-  const ti = event && event.toolInput && typeof event.toolInput === 'object' ? event.toolInput : {};
-  const raw = ti.command || ti.cmd || '';
-  return typeof raw === 'string' ? raw.trim() : '';
-}
-
-function findH14SyntaxWarning(guardResult) {
-  if (!guardResult || !Array.isArray(guardResult.warnings)) {
-    return '';
-  }
-  const hit = guardResult.warnings.find((w) => typeof w === 'string' && /\[H14(?:\b|\/|\])/i.test(w));
-  return hit ? hit.trim() : '';
-}
-
-function buildLoopTargetKey(event) {
-  const toolName = String((event && event.toolName) || '').trim().toLowerCase();
-  if (!toolName) {
-    return '';
-  }
-  const cmd = extractEventCommand(event);
-  if (cmd) {
-    const normalizedCmd = redactPotentialSecrets(cmd).replace(/\s+/g, ' ').trim().slice(0, 160);
-    return normalizedCmd ? `${toolName}:${normalizedCmd}` : '';
-  }
-  const filePath = extractEventFilePath(event);
-  if (filePath) {
-    return `${toolName}:${filePath}`.slice(0, 200);
-  }
-  return '';
-}
-
-function formatDisplayFile(targetFile, cwd) {
-  if (!targetFile) {
-    return 'file';
-  }
-  const rel = path.relative(cwd || process.cwd(), targetFile).replace(/\\/g, '/');
-  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
-    return rel;
-  }
-  return path.basename(targetFile);
-}
-
-function formatTargetLabel(targetKey, cwd) {
-  const colonIdx = String(targetKey || '').indexOf(':');
-  if (colonIdx <= 0) {
-    return String(targetKey || '');
-  }
-  const prefix = targetKey.slice(0, colonIdx);
-  const rawTarget = targetKey.slice(colonIdx + 1);
-  if (prefix === 'bash') {
-    return rawTarget.slice(0, 60);
-  }
-  return `${prefix}:${formatDisplayFile(rawTarget, cwd)}`;
-}
-
-function incrementFileFailureCount(lb, targetFile) {
-  if (!lb || !targetFile || targetFile === '__proto__' || targetFile === 'constructor' || targetFile === 'prototype') {
-    return 0;
-  }
-  const map = lb.fileFailureCounts && typeof lb.fileFailureCounts === 'object' ? lb.fileFailureCounts : {};
-  const existing = Object.prototype.hasOwnProperty.call(map, targetFile) ? map[targetFile] : 0;
-  const prev = Number.isFinite(existing) && existing > 0 ? Math.floor(existing) : 0;
-  const next = prev + 1;
-  // Re-insert so insertion order tracks recency when trimming to MAX_LOOP_BREAKER_FILES.
-  delete map[targetFile];
-  map[targetFile] = next;
-  const keys = Object.keys(map);
-  while (keys.length > MAX_LOOP_BREAKER_FILES) {
-    const oldest = keys.shift();
-    delete map[oldest];
-  }
-  lb.fileFailureCounts = map;
-  return next;
-}
-
-function buildLoopWarningMessage(reason) {
-  return [
-    `[Loop Warning] ${reason}. Reset from first principles:`,
-    '1. Stop patching symptoms and list only verified facts (read/run outputs) vs. unchecked assumptions. 2. Ask Why down to the directly changeable root cause.',
-    '3. Run one minimal diagnostic check to falsify the riskiest assumption before editing again.',
-  ].join('\n');
-}
-
-function isPassingVerification(event, guardResult, isQualifyingFailure) {
-  if (isQualifyingFailure || !event || event.toolName !== 'Bash') {
-    return false;
-  }
-  if (guardResult && guardResult.decision === 'block') {
-    return false;
-  }
-  const cmd = extractEventCommand(event);
-  if (!cmd || !isVerificationCommand(cmd)) {
-    return false;
-  }
-  if (event.exitCode !== undefined && event.exitCode !== 0) {
-    return false;
-  }
-  return true;
-}
-
-/**
- * Evaluate H03 Stuck-Circuit Breaker (non-blocking, bounded per-session state, cooldown isolated from context watermarks).
- * Returns at most one unified 3-line `[Loop Warning]` string per PostToolUse, or '' when silent.
- */
-function evaluateStuckCircuitBreaker(event, state, guardResult, sig) {
-  const lb = normalizeLoopBreakerState(state.loopBreaker);
-  state.loopBreaker = lb;
-
-  const h14Warning = findH14SyntaxWarning(guardResult);
-  const hasToolError = typeof event.toolError === 'string'
-    ? event.toolError.trim().length > 0
-    : Boolean(event.toolError);
-  const hasNonZeroExit = typeof event.exitCode === 'number'
-    && Number.isFinite(event.exitCode)
-    && event.exitCode !== 0;
-  const isQualifyingFailure = hasToolError || hasNonZeroExit || Boolean(h14Warning);
-  const exactRepeatMatched = hasToolLoop(state);
-
-  if (isPassingVerification(event, guardResult, isQualifyingFailure)) {
-    resetLoopBreakerState(state);
-    if (exactRepeatMatched) {
-      return buildLoopWarningMessage(
-        `Exact repeat detected: tool "${event.toolName || 'unknown'}" ran 5 consecutive times with identical input (${sig})`
-      );
-    }
-    return '';
-  }
-
-  const isEditTool = EDIT_TOOLS.has(event.toolName);
-  const targetFile = extractEventFilePath(event);
-
-  if (!isQualifyingFailure) {
-    if (isEditTool && targetFile && !(guardResult && guardResult.decision === 'block')) {
-      lb.activeEditFile = targetFile;
-      lb.pendingEditFailureForFile = true;
-    }
-    if (exactRepeatMatched) {
-      return buildLoopWarningMessage(
-        `Exact repeat detected: tool "${event.toolName || 'unknown'}" ran 5 consecutive times with identical input (${sig})`
-      );
-    }
-    return '';
-  }
-
-  const rawErrorText = [
-    typeof event.toolError === 'string' ? event.toolError : (event.toolError ? String(event.toolError) : ''),
-    h14Warning,
-  ].filter(Boolean).join(' ');
-  const errorCategory = classifyErrorCategory(rawErrorText) || (h14Warning ? 'compile-error' : '');
-  const targetKey = buildLoopTargetKey(event);
-
-  const matchesCategory = Boolean(errorCategory) && errorCategory === lb.lastErrorCategory;
-  const matchesTarget = Boolean(targetKey) && targetKey === lb.lastTargetKey;
-  if (matchesCategory || matchesTarget) {
-    lb.sameCategoryStreak = (lb.sameCategoryStreak || 0) + 1;
-  } else {
-    lb.sameCategoryStreak = 1;
-  }
-  lb.lastErrorCategory = errorCategory;
-  lb.lastTargetKey = targetKey;
-
-  let incrementedFile = '';
-  let incrementedFileCount = 0;
-  if (isEditTool && targetFile) {
-    lb.activeEditFile = targetFile;
-    incrementedFile = targetFile;
-    incrementedFileCount = incrementFileFailureCount(lb, targetFile);
-    lb.pendingEditFailureForFile = false;
-  } else if (lb.activeEditFile && lb.pendingEditFailureForFile) {
-    incrementedFile = lb.activeEditFile;
-    incrementedFileCount = incrementFileFailureCount(lb, lb.activeEditFile);
-    lb.pendingEditFailureForFile = false;
-  }
-
-  const fileThrashMatched = Boolean(incrementedFile) && incrementedFileCount >= 3;
-  const streakMatched = lb.sameCategoryStreak >= 3;
-  const failureTriggerMatched = fileThrashMatched || streakMatched;
-
-  if (failureTriggerMatched) {
-    if (lb.cooldownRemaining > 0) {
-      lb.cooldownRemaining -= 1;
-      return '';
-    }
-    lb.cooldownRemaining = 1;
-    if (fileThrashMatched) {
-      const displayFile = formatDisplayFile(incrementedFile, event.cwd);
-      return buildLoopWarningMessage(
-        `Same-file edit-failure thrash detected on "${displayFile}" (${incrementedFileCount} edit-failure cycles without passing verification)`
-      );
-    }
-    const detailParts = [];
-    if (errorCategory) detailParts.push(errorCategory);
-    if (targetKey) detailParts.push(formatTargetLabel(targetKey, event.cwd));
-    const detailSuffix = detailParts.length > 0 ? ` (${detailParts.join(' · ')})` : '';
-    return buildLoopWarningMessage(
-      `Consecutive failure streak detected: ${lb.sameCategoryStreak} failures in a row${detailSuffix}`
-    );
-  }
-
-  if (lb.cooldownRemaining > 0) {
-    lb.cooldownRemaining -= 1;
-  }
-
-  if (exactRepeatMatched) {
-    return buildLoopWarningMessage(
-      `Exact repeat detected: tool "${event.toolName || 'unknown'}" ran 5 consecutive times with identical input (${sig})`
-    );
-  }
-
   return '';
 }
 

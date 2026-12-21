@@ -10,6 +10,11 @@ const MAX_PENDING_CONTEXT = 20;
 const MAX_LOOP_BREAKER_FILES = 20;
 const DEFAULT_SWEEP_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 const STALE_TMP_AGE_MS = 24 * 60 * 60 * 1000;
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isUnsafeObjectKey(key) {
+  return typeof key !== 'string' || !key || UNSAFE_OBJECT_KEYS.has(key);
+}
 
 /**
  * Sanitize sessionId for safe single-segment filename usage.
@@ -116,10 +121,7 @@ function normalizeLoopBreakerState(raw) {
     for (const [key, value] of Object.entries(raw.fileFailureCounts)) {
       const cleanedKey = typeof key === 'string' ? key.trim().slice(0, 300) : '';
       if (
-        cleanedKey
-        && cleanedKey !== '__proto__'
-        && cleanedKey !== 'constructor'
-        && cleanedKey !== 'prototype'
+        !isUnsafeObjectKey(cleanedKey)
         && Number.isFinite(value)
         && value > 0
       ) {
@@ -406,6 +408,7 @@ module.exports = {
   MAX_RECENT_TOOLS,
   MAX_LOOP_BREAKER_FILES,
   DEFAULT_SWEEP_AGE_MS,
+  isUnsafeObjectKey,
   sanitizeSessionId,
   resolveRuntimeDir,
   getStateFilePath,

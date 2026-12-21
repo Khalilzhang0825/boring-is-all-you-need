@@ -14,7 +14,15 @@ const {
   sweepExpiredStates,
   createDefaultState,
   getStateFilePath,
+  isUnsafeObjectKey,
 } = require('../core/hooks/lib/state');
+const {
+  extractEventFilePath,
+  buildLoopTargetKey,
+  incrementFileFailureCount,
+  evaluateStuckCircuitBreaker,
+} = require('../core/hooks/lib/loop-breaker');
+const { normalizePathKey } = require('../core/hooks/guards/utils');
 const { routeSkills, loadAvailableSkills } = require('../core/hooks/lib/skill-router');
 const {
   sendDesktopNotification,
@@ -2357,7 +2365,7 @@ test('Ticket #38: PostCompact, SessionStart(compact), and SessionEnd (H06) clear
     }
     const st = loadState(sessionId, { env, resolveDataDir: memory.resolveDataDir });
     assert.equal(st.loopBreaker.sameCategoryStreak, 2);
-    assert.equal(st.loopBreaker.fileFailureCounts[filePath], 2);
+    assert.equal(st.loopBreaker.fileFailureCounts[normalizePathKey(filePath)], 2);
   }
 
   function assertCleared(sessionId) {
@@ -2532,4 +2540,99 @@ test('Ticket #38: Cross-host Stuck-Circuit Breaker verification across Claude, A
   );
   assert.equal(piAfterResetFail.normalizedResult.decision, 'allow');
   assert.equal(piAfterResetFail.normalizedResult.warnings.filter((w) => w.startsWith('[Loop Warning]')).length, 0);
+});
+
+test('loop-breaker: win32 case-insensitive path matching preserves POSIX sensitivity and prototype-key guard', () => {
+  const winOpts = { platform: 'win32' };
+  const posixOpts = { platform: 'linux' };
+
+  // 1. win32 path normalization collapses case and slash variants into one canonical key
+  const winA = extractEventFilePath({ cwd: 'C:\\Repo', toolInput: { filePath: 'src\\Calc.js' } }, 'win32');
+  const winB = extractEventFilePath({ cwd: 'C:\\Repo', toolInput: { filePath: 'C:\\REPO\\SRC\\calc.js' } }, 'win32');
+  const winC = extractEventFilePath({ cwd: 'c:\\repo', toolInput: { filePath: 'src/CALC.js' } }, 'win32');
+  assert.equal(winA, 'c:\\repo\\src\\calc.js');
+  assert.equal(winB, winA);
+  assert.equal(winC, winA);
+  assert.equal(
+    buildLoopTargetKey({ toolName: 'Edit', cwd: 'C:\\Repo', toolInput: { filePath: 'src\\Calc.js' } }, 'win32'),
+    buildLoopTargetKey({ toolName: 'Edit', cwd: 'c:\\repo', toolInput: { filePath: 'SRC/calc.js' } }, 'win32')
+  );
+
+  // 2. 3 win32 edit-failure cycles with varying path casing accumulate into one fileFailureCounts entry and trip thrash warning
+  const winState = createDefaultState('win32-thrash');
+  const winPaths = ['src\\Calc.js', 'C:\\REPO\\SRC\\calc.js', 'src/CALC.js'];
+  const errs = ['ENOENT: missing', 'ETIMEDOUT: timeout', 'AssertionError: fail'];
+  let thrashWarning = '';
+  for (let i = 0; i < winPaths.length; i += 1) {
+    const editWarn = evaluateStuckCircuitBreaker(
+      { cwd: 'C:\\Repo', toolName: 'Edit', toolInput: { filePath: winPaths[i] } },
+      winState,
+      null,
+      `sig-e-${i}`,
+      winOpts
+    );
+    assert.equal(editWarn, '');
+    const failWarn = evaluateStuckCircuitBreaker(
+      { cwd: 'C:\\Repo', toolName: 'Bash', toolInput: { command: `node test-${i}.js` }, toolError: errs[i] },
+      winState,
+      null,
+      `sig-f-${i}`,
+      winOpts
+    );
+    if (i < 2) {
+      assert.equal(failWarn, '');
+    } else {
+      thrashWarning = failWarn;
+    }
+  }
+  assert.match(thrashWarning, /\[Loop Warning\] Same-file edit-failure thrash detected on "src\/calc\.js" \(3 edit-failure cycles/);
+  assert.equal(winState.loopBreaker.activeEditFile, 'c:\\repo\\src\\calc.js');
+  assert.deepEqual(winState.loopBreaker.fileFailureCounts, { 'c:\\repo\\src\\calc.js': 3 });
+
+  // 3. Direct Edit failures across case variants on win32 match lastTargetKey identically (streak = 3)
+  const winTargetState = createDefaultState('win32-target');
+  let streakWarning = '';
+  for (let i = 0; i < winPaths.length; i += 1) {
+    const w = evaluateStuckCircuitBreaker(
+      { cwd: 'C:\\Repo', toolName: 'Edit', toolInput: { filePath: winPaths[i] }, exitCode: 1 },
+      winTargetState,
+      null,
+      `sig-t-${i}`,
+      winOpts
+    );
+    if (i === 2) streakWarning = w;
+  }
+  assert.equal(winTargetState.loopBreaker.sameCategoryStreak, 3);
+  assert.equal(winTargetState.loopBreaker.lastTargetKey, 'edit:c:\\repo\\src\\calc.js');
+  assert.match(streakWarning, /\[Loop Warning\]/);
+
+  // 4. POSIX path matching remains strictly case-sensitive
+  const posixUpper = extractEventFilePath({ cwd: '/repo', toolInput: { filePath: 'src/Calc.js' } }, 'linux');
+  const posixLower = extractEventFilePath({ cwd: '/repo', toolInput: { filePath: 'src/calc.js' } }, 'linux');
+  assert.equal(posixUpper, '/repo/src/Calc.js');
+  assert.equal(posixLower, '/repo/src/calc.js');
+  assert.notEqual(posixUpper, posixLower);
+
+  const posixState = createDefaultState('posix-case');
+  for (const fp of ['src/Calc.js', 'src/calc.js', 'src/CALC.js']) {
+    evaluateStuckCircuitBreaker({ cwd: '/repo', toolName: 'Edit', toolInput: { filePath: fp } }, posixState, null, 's', posixOpts);
+    const w = evaluateStuckCircuitBreaker(
+      { cwd: '/repo', toolName: 'Bash', toolInput: { command: `node ${fp}` }, toolError: `err-${fp}` },
+      posixState,
+      null,
+      's2',
+      posixOpts
+    );
+    assert.equal(w, '');
+  }
+  assert.equal(Object.keys(posixState.loopBreaker.fileFailureCounts).length, 3);
+
+  // 5. Shared prototype-key guard rejects unsafe keys
+  assert.equal(isUnsafeObjectKey('__proto__'), true);
+  assert.equal(isUnsafeObjectKey('constructor'), true);
+  assert.equal(isUnsafeObjectKey('prototype'), true);
+  assert.equal(isUnsafeObjectKey(''), true);
+  assert.equal(isUnsafeObjectKey('/repo/src/calc.js'), false);
+  assert.equal(incrementFileFailureCount(posixState.loopBreaker, '__proto__', 'linux'), 0);
+  assert.equal(incrementFileFailureCount(posixState.loopBreaker, 'constructor', 'win32'), 0);
 });

@@ -92,7 +92,7 @@ We feed an identical **30-session mixed observation stream** (3 valid recurring 
 | **Static Guardrail Recall / Benign FPR** (32 cases) | 0% / 0% (0/7) | 100% / 0% (0/7) | — | **100% / 0% (0/7)** |
 | **Compaction, Continuity & Stuck-Circuit Breaker** (5 cases) | 0% (0/5) | 100% (5/5) | — | **100% (5/5)** |
 | **Output Contract Deterministic Benchmark** (24 bilingual fixtures) | — | **100% (24/24)** | — | **100% (24/24)** |
-| **Always-On Rules Budget & Hook Latency (`p95`)** | 0 L / 0 ms | 45 L (~2,067 tok) / 0.29 ms | — | **45 L (~2,067 tok) / 0.33 ms** |
+| **Always-On Rules Budget & Hook Latency (`p95`)** | 0 L / 0 ms | 45 L (~2,067 tok) / 0.67 ms | — | **45 L (~2,067 tok) / 0.45 ms** |
 
 > **Key takeaway**: Static harnesses cannot learn repo-specific pitfalls across sessions (`0/3`), while ungoverned black-box auto-RSI learns them at the cost of **103× context bloat**, **33.3% false positives on `npm test`/`git status`**, and **raw credential leaks**. Governed RSI converges the valid fixes while holding FPR and secret leaks strictly at `0`.
 
